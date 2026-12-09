@@ -1,14 +1,13 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
-import { notifyAccountsMutated, notifyJobsMutated } from "@/lib/client-events";
+import { ACCOUNTS_MUTATED_EVENT } from "@/lib/accounts-snapshots";
+import { JOBS_MUTATED_EVENT } from "@/lib/jobs-snapshots";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { Badge } from "@/components/ui/badge";
 import { Field, FieldDescription, FieldLabel, FieldMessage } from "@/components/ui/field";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { CSRF_HEADER_NAME } from "@/lib/constants";
 import { ALLOWED_MEDIA_TYPES } from "@/lib/types";
 import type { SyncJobRow, TelegramLoginState } from "@/lib/types";
@@ -29,6 +28,10 @@ type JsonResult<TData = unknown> =
       ok: false;
       error: string;
     };
+
+function notifyMutated(eventName: string) {
+  window.dispatchEvent(new Event(eventName));
+}
 
 function parseFilterLines(value: FormDataEntryValue | null) {
   return String(value || "")
@@ -107,7 +110,7 @@ export function AccountCreateForm({ onCreated }: { onCreated?: (accountId: strin
         setState({ error: null, success: "Account created. Continue with Telegram login below." });
         form.reset();
         onCreated?.(result.data.account.id);
-        notifyAccountsMutated();
+        notifyMutated(ACCOUNTS_MUTATED_EVENT);
       }}
     >
       <Field>
@@ -492,7 +495,7 @@ export function AccountActionButtons({
                 "Checking connectivity...",
                 () => submitJson(`/api/accounts/${accountId}/connectivity`, {}),
                 () => {
-                  notifyAccountsMutated();
+                  notifyMutated(ACCOUNTS_MUTATED_EVENT);
                   return "Connectivity checked";
                 },
               );
@@ -514,7 +517,7 @@ export function AccountActionButtons({
                 () => {
                   setPhoneCode("");
                   setPassword("");
-                  notifyAccountsMutated();
+                  notifyMutated(ACCOUNTS_MUTATED_EVENT);
                   return "Verification code requested. Enter the code from Telegram below.";
                 },
               );
@@ -540,7 +543,7 @@ export function AccountActionButtons({
               );
 
               if (refreshed) {
-                notifyAccountsMutated();
+                notifyMutated(ACCOUNTS_MUTATED_EVENT);
               }
             }}
           >
@@ -567,7 +570,7 @@ export function AccountActionButtons({
                 () => submitJson<{ loginState: string }>(`/api/accounts/${accountId}/verify-code`, { phoneCode: trimmedCode }),
                 (data) => {
                   setPhoneCode("");
-                  notifyAccountsMutated();
+                  notifyMutated(ACCOUNTS_MUTATED_EVENT);
                   return data.loginState === "ready" ? "Telegram login complete." : "Code accepted. Enter your two-factor password.";
                 },
               );
@@ -610,7 +613,7 @@ export function AccountActionButtons({
               () => submitJson(`/api/accounts/${accountId}/verify-password`, { password }),
               () => {
                 setPassword("");
-                notifyAccountsMutated();
+                notifyMutated(ACCOUNTS_MUTATED_EVENT);
                 return "Telegram login complete.";
               },
             );
@@ -653,7 +656,7 @@ export function AccountActionButtons({
                   () => {
                     setPhoneCode("");
                     setPassword("");
-                    notifyAccountsMutated();
+                    notifyMutated(ACCOUNTS_MUTATED_EVENT);
                     return "Verification code requested.";
                   },
                 );
@@ -677,7 +680,7 @@ export function AccountActionButtons({
                 "Deleting account...",
                 () => submitJson<{ deleted: boolean }>(`/api/accounts/${accountId}`, {}, "DELETE"),
                 () => {
-                  notifyAccountsMutated();
+                  notifyMutated(ACCOUNTS_MUTATED_EVENT);
                   return "Account deleted";
                 },
               );
@@ -709,7 +712,7 @@ export function JobActionButtons({ jobId, status }: { jobId: string; status: str
       }
 
       setFeedback({ message: successMessage, tone: "success" });
-      notifyJobsMutated();
+      notifyMutated(JOBS_MUTATED_EVENT);
     } catch (error) {
       setFeedback({ message: error instanceof Error ? error.message : "Job action failed", tone: "error" });
     } finally {
@@ -762,34 +765,5 @@ export function JobActionButtons({ jobId, status }: { jobId: string; status: str
       </Button>
       <ActionFeedback feedback={feedback} />
     </div>
-  );
-}
-
-export function AccountActionPanel({
-  accountId,
-  accountLabel,
-  loginState,
-  phoneNumber,
-}: {
-  accountId: string;
-  accountLabel: string;
-  loginState: TelegramLoginState;
-  phoneNumber: string;
-}) {
-  return (
-    <Card>
-      <CardHeader className="gap-3 pb-2">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <CardTitle className="text-base text-foreground">{accountLabel}</CardTitle>
-            <CardDescription>{phoneNumber}</CardDescription>
-          </div>
-          <Badge variant={loginState === "ready" ? "green" : "amber"}>{loginState}</Badge>
-        </div>
-      </CardHeader>
-      <CardContent>
-        <AccountActionButtons accountId={accountId} accountLabel={accountLabel} loginState={loginState} />
-      </CardContent>
-    </Card>
   );
 }

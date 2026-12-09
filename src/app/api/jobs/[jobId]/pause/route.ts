@@ -1,27 +1,11 @@
-import { assertCsrf } from "@/lib/csrf";
-import { jobRepository, withRepositoryError } from "@/lib/db/repositories";
-import { fail, ok } from "@/lib/http";
-import { unstable_rethrow as rethrowNextError } from "next/navigation";
+import { jobRepository } from "@/lib/db/repositories";
+import { handleJobControlPost } from "../control";
 
-export async function POST(
-  _request: Request,
-  context: { params: Promise<{ jobId: string }> },
-) {
-  try {
-    await assertCsrf();
-    const { jobId } = await context.params;
-    const job = jobRepository.getById(jobId);
-    if (!job) {
-      return fail("Job not found", 404);
-    }
-    if (!["pending", "running"].includes(job.status)) {
-      return fail("Only pending or running jobs can be paused", 409);
-    }
-
-    const updatedJob = withRepositoryError(() => jobRepository.requestPause(jobId));
-    return ok({ job: updatedJob });
-  } catch (error) {
-    rethrowNextError(error);
-    return fail(error instanceof Error ? error.message : "Failed to pause job", 400);
-  }
+export function POST(_request: Request, context: { params: Promise<{ jobId: string }> }) {
+  return handleJobControlPost(context, {
+    canTransition: (status) => status === "pending" || status === "running",
+    conflictMessage: "Only pending or running jobs can be paused",
+    transition: (jobId) => jobRepository.requestPause(jobId),
+    fallbackError: "Failed to pause job",
+  });
 }

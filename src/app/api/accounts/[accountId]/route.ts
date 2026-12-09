@@ -1,5 +1,5 @@
 import { assertCsrf } from "@/lib/csrf";
-import { accountRepository, withRepositoryError } from "@/lib/db/repositories";
+import { accountRepository } from "@/lib/db/repositories";
 import { fail, ok } from "@/lib/http";
 import { unstable_rethrow as rethrowNextError } from "next/navigation";
 
@@ -9,7 +9,7 @@ export async function DELETE(_request: Request, context: RouteContext) {
   try {
     await assertCsrf();
     const { accountId } = await context.params;
-    const deleted = withRepositoryError(() => accountRepository.delete(accountId));
+    const deleted = accountRepository.delete(accountId);
     if (!deleted) {
       return fail("Account not found", 404);
     }

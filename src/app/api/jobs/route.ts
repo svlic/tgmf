@@ -1,5 +1,5 @@
 import { assertCsrf } from "@/lib/csrf";
-import { accountRepository, jobRepository, withRepositoryError } from "@/lib/db/repositories";
+import { accountRepository, jobRepository } from "@/lib/db/repositories";
 import { fail, ok } from "@/lib/http";
 import { unstable_rethrow as rethrowNextError } from "next/navigation";
 import { jobSchema } from "@/lib/validation/forms";
@@ -13,26 +13,24 @@ export async function POST(request: Request) {
       return fail("Account not found", 404);
     }
 
-    const job = withRepositoryError(() =>
-      jobRepository.create({
-        accountId: payload.accountId,
-        sourceChannelRef: payload.sourceChannelRef,
-        targetChannelRef: payload.targetChannelRef,
-        startMessageId: payload.startMessageId,
-        endMessageId: payload.endMessageId,
-        selection: payload.selection,
-        searchQuery: payload.searchQuery,
-        jobOrder: payload.jobOrder,
-        mode: payload.mode,
-        albumStrategy: payload.albumStrategy,
-        allowedMediaTypes: payload.allowedMediaTypes,
-        keywordWhitelist: payload.keywordWhitelist,
-        keywordBlacklist: payload.keywordBlacklist,
-        regexWhitelist: payload.regexWhitelist,
-        regexBlacklist: payload.regexBlacklist,
-        delaySeconds: payload.delaySeconds,
-      }),
-    );
+    const job = jobRepository.create({
+      accountId: payload.accountId,
+      sourceChannelRef: payload.sourceChannelRef,
+      targetChannelRef: payload.targetChannelRef,
+      startMessageId: payload.startMessageId,
+      endMessageId: payload.endMessageId,
+      selection: payload.selection,
+      searchQuery: payload.searchQuery,
+      jobOrder: payload.jobOrder,
+      mode: payload.mode,
+      albumStrategy: payload.albumStrategy,
+      allowedMediaTypes: payload.allowedMediaTypes,
+      keywordWhitelist: payload.keywordWhitelist,
+      keywordBlacklist: payload.keywordBlacklist,
+      regexWhitelist: payload.regexWhitelist,
+      regexBlacklist: payload.regexBlacklist,
+      delaySeconds: payload.delaySeconds,
+    });
 
     return ok({ job });
   } catch (error) {

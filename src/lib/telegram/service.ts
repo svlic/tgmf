@@ -11,7 +11,7 @@ import {
   transferRecordRepository,
   jobRepository,
 } from "@/lib/db/repositories";
-import { normalizeAllowedMediaType } from "@/lib/media-types";
+import { parseAllowedMediaTypeList } from "@/lib/media-types";
 import type { AllowedMediaType, DialogCacheRow, SyncJobRow } from "@/lib/types";
 import { nowIso, safeErrorMessage, sleep } from "@/lib/utils";
 import {
@@ -277,19 +277,6 @@ function getDocumentFromMessage(message: MessageLike) {
 
 function isPhotoMessage(message: MessageLike) {
   return message.media instanceof Api.MessageMediaPhoto;
-}
-
-function parseAllowedMediaTypes(value: string) {
-  try {
-    const parsed = JSON.parse(value);
-    if (!Array.isArray(parsed)) {
-      return new Set<AllowedMediaType>();
-    }
-
-    return new Set(parsed.map(normalizeAllowedMediaType).filter((mediaType): mediaType is AllowedMediaType => mediaType !== null));
-  } catch {
-    return new Set<AllowedMediaType>();
-  }
 }
 
 const COPY_PROGRESS_REPORT_INTERVAL_MS = 2_000;
@@ -736,7 +723,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
     } else {
       messageIds = buildMessageSequence(job);
     }
-    const mediaFilter = parseAllowedMediaTypes(job.allowed_media_types);
+    const mediaFilter = new Set(parseAllowedMediaTypeList(job.allowed_media_types));
     const textFilter = parseMessageTextFilterFromJob(job);
     const groupedMessagesCache = new Map<string, MessageLike[]>();
     const messageCache = new Map<number, MessageLike | null>();
@@ -787,37 +774,20 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
     };
 
     for (let index = 0; index < messageIds.length; index += 1) {
-      const nextMessageId = messageIds[index + 1] ?? null;
-      const currentJob = jobRepository.getById(job.id);
-      if (!currentJob) {
-        flushAlreadyTransferredProgress(nextMessageId);
-        throw new Error("Job no longer exists");
-      }
-      if (currentJob.cancel_requested_at) {
-        flushAlreadyTransferredProgress(nextMessageId);
-        jobRepository.setStatus(job.id, "cancelled", {
-          finished_at: nowIso(),
-          worker_id: workerId,
-        });
-        return;
-      }
-      if (currentJob.status === "paused") {
-        flushAlreadyTransferredProgress(nextMessageId);
-        return;
-      }
-
       const messageId = messageIds[index];
+      const nextMessageId = messageIds[index + 1] ?? null;
       execution.sourceMessageId = messageId;
-      execution.assertActive();
+      try {
+        execution.assertActive();
+      } catch (error) {
+        flushAlreadyTransferredProgress(nextMessageId);
+        throw error;
+      }
       onHeartbeat();
 
       try {
         const alreadyTransferred = transferRecordRepository.getByJobAndSourceMessageId(job.id, messageId);
-        if (
-          alreadyTransferred?.status === "sent" ||
-          alreadyTransferred?.status === "warn" ||
-          alreadyTransferred?.status === "skipped"
-        ) {
+        if (alreadyTransferred && TERMINAL_TRANSFER_STATUSES.has(alreadyTransferred.status)) {
           pendingAlreadyTransferredCount += 1;
           if (pendingAlreadyTransferredCount >= alreadyTransferredFlushThreshold) {
             flushAlreadyTransferredProgress(nextMessageId);

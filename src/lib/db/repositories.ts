@@ -16,7 +16,7 @@ import type {
   WorkerHeartbeatRow,
   JobStatus,
 } from "@/lib/types";
-import { generateId, nowIso, safeErrorMessage } from "@/lib/utils";
+import { generateId, nowIso } from "@/lib/utils";
 import { systemErrorFields, systemLog } from "@/lib/logger";
 
 function logControlWorkerSnapshot(jobId: string) {
@@ -690,11 +690,3 @@ export const workerRepository = {
       | undefined;
   },
 };
-
-export function withRepositoryError<T>(callback: () => T) {
-  try {
-    return callback();
-  } catch (error) {
-    throw new Error(safeErrorMessage(error));
-  }
-}

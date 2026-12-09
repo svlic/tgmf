@@ -23,30 +23,7 @@ import {
   type JobDetailSnapshot,
 } from "@/lib/jobs-snapshots";
 import { formatJobDateTime, formatMessageBounds, jobStatusVariant } from "@/lib/job-ui";
-import { normalizeAllowedMediaType } from "@/lib/media-types";
-import type { AllowedMediaType } from "@/lib/types";
-
-function parseJsonStringArray(value: string) {
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .filter((item): item is string => typeof item === "string")
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0);
-  } catch {
-    return [];
-  }
-}
-
-function parseAllowedMediaTypes(value: string): AllowedMediaType[] {
-  return parseJsonStringArray(value)
-    .map(normalizeAllowedMediaType)
-    .filter((mediaType): mediaType is AllowedMediaType => mediaType !== null);
-}
+import { parseAllowedMediaTypeList, parseJsonStringList } from "@/lib/media-types";
 
 function FilterList({ label, values }: { label: string; values: string[] }) {
   return (
@@ -81,11 +58,11 @@ export function JobDetailLive({ initial }: JobDetailLiveProps) {
   });
 
   const job = data.job;
-  const allowedMediaTypes = parseAllowedMediaTypes(job.allowed_media_types);
-  const keywordWhitelist = parseJsonStringArray(job.keyword_whitelist);
-  const keywordBlacklist = parseJsonStringArray(job.keyword_blacklist);
-  const regexWhitelist = parseJsonStringArray(job.regex_whitelist);
-  const regexBlacklist = parseJsonStringArray(job.regex_blacklist);
+  const allowedMediaTypes = parseAllowedMediaTypeList(job.allowed_media_types);
+  const keywordWhitelist = parseJsonStringList(job.keyword_whitelist);
+  const keywordBlacklist = parseJsonStringList(job.keyword_blacklist);
+  const regexWhitelist = parseJsonStringList(job.regex_whitelist);
+  const regexBlacklist = parseJsonStringList(job.regex_blacklist);
 
   return (
     <div className="space-y-6">

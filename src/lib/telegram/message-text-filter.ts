@@ -1,4 +1,5 @@
-import { MAX_FILTER_ITEMS } from "@/lib/filter-limits";
+import { MAX_FILTER_ITEMS } from "@/lib/constants";
+import { parseJsonStringList } from "@/lib/media-types";
 import type { SyncJobRow } from "@/lib/types";
 
 const MAX_REGEX_TEXT_LENGTH = 4096;
@@ -13,23 +14,6 @@ export type MessageTextFilter = {
 export type TextFilterableMessage = {
   message?: string;
 };
-
-function parseStringList(value: string) {
-  try {
-    const parsed: unknown = JSON.parse(value);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed
-      .filter((item): item is string => typeof item === "string")
-      .map((item) => item.trim())
-      .filter((item) => item.length > 0)
-      .slice(0, MAX_FILTER_ITEMS);
-  } catch {
-    return [];
-  }
-}
 
 export function hasNestedQuantifier(pattern: string) {
   return /\([^)]*[+*][^)]*\)\s*(?:[+*]|\{\d*,?\d*\})/.test(pattern);
@@ -68,10 +52,10 @@ export function parseMessageTextFilterFromLists(input: {
 
 export function parseMessageTextFilterFromJob(job: SyncJobRow): MessageTextFilter {
   return parseMessageTextFilterFromLists({
-    keywordWhitelist: parseStringList(job.keyword_whitelist),
-    keywordBlacklist: parseStringList(job.keyword_blacklist),
-    regexWhitelist: parseStringList(job.regex_whitelist),
-    regexBlacklist: parseStringList(job.regex_blacklist),
+    keywordWhitelist: parseJsonStringList(job.keyword_whitelist, MAX_FILTER_ITEMS),
+    keywordBlacklist: parseJsonStringList(job.keyword_blacklist, MAX_FILTER_ITEMS),
+    regexWhitelist: parseJsonStringList(job.regex_whitelist, MAX_FILTER_ITEMS),
+    regexBlacklist: parseJsonStringList(job.regex_blacklist, MAX_FILTER_ITEMS),
   });
 }
 

@@ -1,6 +1,5 @@
 import { z } from "zod";
-import { DEFAULT_DELAY_SECONDS } from "@/lib/constants";
-import { MAX_FILTER_ITEMS } from "@/lib/filter-limits";
+import { DEFAULT_DELAY_SECONDS, MAX_FILTER_ITEMS } from "@/lib/constants";
 import { hasNestedQuantifier } from "@/lib/telegram/message-text-filter";
 import { ALLOWED_MEDIA_TYPES } from "@/lib/types";
 

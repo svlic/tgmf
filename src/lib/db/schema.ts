@@ -1,6 +1,4 @@
 export const schemaStatements = [
-  `PRAGMA journal_mode = WAL;`,
-  `PRAGMA foreign_keys = ON;`,
   `CREATE TABLE IF NOT EXISTS telegram_accounts (
     id TEXT PRIMARY KEY,
     label TEXT NOT NULL,
