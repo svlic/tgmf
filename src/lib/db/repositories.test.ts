@@ -195,7 +195,7 @@ describe("account-scoped Telegram flood waits", () => {
     expect(jobRepository.getById(secondCoolingJob.id)?.status).toBe("pending");
     expect(accountRepository.getById(coolingAccount.id)).toMatchObject({
       flood_wait_until: expect.any(String),
-      adaptive_interval_ms: 6_000,
+      adaptive_interval_ms: 4_000,
     });
     expect(jobEventRepository.listLatestForJob(coolingJob.id, 10)).toEqual([
       expect.objectContaining({
@@ -204,7 +204,7 @@ describe("account-scoped Telegram flood waits", () => {
         status: "warn",
         details: "FLOOD_WAIT_60",
         wait_seconds: 60,
-        adaptive_interval_ms: 6_000,
+        adaptive_interval_ms: 4_000,
       }),
     ]);
     expect(
@@ -223,7 +223,7 @@ describe("account-scoped Telegram flood waits", () => {
     expect(jobRepository.claimNext("worker_after_wait")?.account_id).toBe(coolingAccount.id);
   });
 
-  it("backs off repeatedly and recovers gradually toward zero after successful RPCs", () => {
+  it("backs off smoothly without exploding on huge waits and recovers gradually toward zero", () => {
     // Given
     const { account, job } = createReadyAccountAndJob("adaptive", "+10000000017");
     jobRepository.setStatus(job.id, "running", { worker_id: "adaptive_worker" });
@@ -237,7 +237,7 @@ describe("account-scoped Telegram flood waits", () => {
     expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(4_000);
     jobRepository.setStatus(job.id, "running", { worker_id: "adaptive_worker" });
 
-    // When
+    // Repeat flood escalates 1.5x instead of doubling aggressively, and a huge 2911s wait stays bounded.
     jobRepository.deferForFloodWait({
       jobId: job.id,
       accountId: account.id,
@@ -245,20 +245,28 @@ describe("account-scoped Telegram flood waits", () => {
       waitSeconds: 60,
       errorMessage: "FLOOD_WAIT_60",
     });
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(6_000);
+
+    jobRepository.setStatus(job.id, "running", { worker_id: "adaptive_worker" });
+    jobRepository.deferForFloodWait({
+      jobId: job.id,
+      accountId: account.id,
+      workerId: "adaptive_worker",
+      waitSeconds: 2911,
+      errorMessage: "FLOOD_WAIT_2911",
+    });
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(10_000);
+
+    accountRepository.recordTelegramSuccess(account.id, 2_000);
     expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(8_000);
 
     accountRepository.recordTelegramSuccess(account.id, 2_000);
-    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(6_000);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(6_400);
 
-    accountRepository.recordTelegramSuccess(account.id, 2_000);
-    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(4_500);
-
-    // Keeps decaying cleanly back to 0 once it drops to or below the configured floor.
-    accountRepository.recordTelegramSuccess(account.id, 2_000);
-    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(3_375);
-    accountRepository.recordTelegramSuccess(account.id, 2_000);
-    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(2_375);
-    accountRepository.recordTelegramSuccess(account.id, 2_000);
+    // Keeps decaying smoothly back to 0 once at or below the configured floor.
+    for (let step = 0; step < 6; step += 1) {
+      accountRepository.recordTelegramSuccess(account.id, 2_000);
+    }
     expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(0);
   });
 
@@ -284,15 +292,13 @@ describe("account-scoped Telegram flood waits", () => {
       waitSeconds: 10,
       errorMessage: "FLOOD_WAIT_10",
     });
-    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(2_000);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(3_000);
 
     accountRepository.recordTelegramSuccess(account.id, 0);
-    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(1_500);
-    accountRepository.recordTelegramSuccess(account.id, 0);
-    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(1_000);
-    accountRepository.recordTelegramSuccess(account.id, 0);
-    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(500);
-    accountRepository.recordTelegramSuccess(account.id, 0);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(2_400);
+    for (let step = 0; step < 5; step += 1) {
+      accountRepository.recordTelegramSuccess(account.id, 0);
+    }
     expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(0);
   });
 

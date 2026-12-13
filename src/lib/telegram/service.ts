@@ -29,8 +29,8 @@ import {
 import { TELEGRAM_READ_INTERVAL_MS } from "@/lib/constants";
 import {
   ADAPTIVE_READ_BACKOFF_MAX_MS,
-  ADAPTIVE_RECOVERY_SUCCESS_STREAK,
   getTelegramFloodWaitInfo,
+  shouldTriggerAdaptiveRecovery,
 } from "@/lib/telegram/flood-wait";
 import { AccountSendLimiter } from "@/lib/telegram/send-limiter";
 import { JobExecution, JobExecutionError } from "@/lib/telegram/job-execution";
@@ -88,7 +88,7 @@ export function resolveTelegramAttemptIntervalMs(
 ): number {
   if (kind === "read") {
     const readFloorMs = configuredSendIntervalMs > 0 ? Math.min(TELEGRAM_READ_INTERVAL_MS, configuredSendIntervalMs) : 0;
-    const boundedReadAdaptiveMs = Math.min(Math.max(0, adaptiveIntervalMs), ADAPTIVE_READ_BACKOFF_MAX_MS);
+    const boundedReadAdaptiveMs = Math.min(Math.round(Math.max(0, adaptiveIntervalMs) * 0.25), ADAPTIVE_READ_BACKOFF_MAX_MS);
     return Math.max(readFloorMs, boundedReadAdaptiveMs);
   }
   return Math.max(configuredSendIntervalMs, adaptiveIntervalMs);
@@ -769,6 +769,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
   client.floodSleepThreshold = 0;
   const configuredIntervalMs = job.delay_seconds * 1_000;
   let successfulSendStreak = 0;
+  let recoveryWindowStartedAt: number | null = null;
   const telegramAttempt: TelegramAttempt = async (kind, attempt, sourceMessageIds = [], phase = kind) => {
     const account = accountRepository.getById(job.account_id);
     const minimumIntervalMs = resolveTelegramAttemptIntervalMs(
@@ -798,9 +799,17 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         return attempt();
       }, { interruptible: kind === "read" && phase !== "download_media" });
       if (shouldRecordTelegramSuccess(kind)) {
+        const completedAt = Date.now();
         successfulSendStreak += 1;
-        if (successfulSendStreak >= ADAPTIVE_RECOVERY_SUCCESS_STREAK) {
+        if (recoveryWindowStartedAt === null) {
+          recoveryWindowStartedAt = completedAt;
+        }
+        if (shouldTriggerAdaptiveRecovery({
+          successfulSendStreak,
+          cleanWindowElapsedMs: completedAt - recoveryWindowStartedAt,
+        })) {
           successfulSendStreak = 0;
+          recoveryWindowStartedAt = null;
           accountRepository.recordTelegramSuccess(job.account_id, configuredIntervalMs);
         }
       }
@@ -808,6 +817,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
     } catch (error) {
       if (getTelegramFloodWaitInfo(error) !== null) {
         successfulSendStreak = 0;
+        recoveryWindowStartedAt = null;
       }
       if (error instanceof JobExecutionError && error.code === "operation_timeout" && kind !== "read") {
         // A lost response is not evidence of a failed send. Do not automatically resend it on resume.

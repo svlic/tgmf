@@ -11,14 +11,18 @@ import {
   type CaptionSelectableMessage,
 } from "@/lib/telegram/album-policy";
 import {
+  ADAPTIVE_FLOOD_BACKOFF_MAX_MS,
   ADAPTIVE_READ_BACKOFF_MAX_MS,
+  ADAPTIVE_RECOVERY_MIN_SENDS,
   ADAPTIVE_RECOVERY_SUCCESS_STREAK,
+  ADAPTIVE_RECOVERY_WINDOW_MS,
   FLOOD_WAIT_COOLDOWN_BUFFER_SECONDS,
   computeFloodWaitCooldownMs,
   computeNextAdaptiveIntervalMs,
   computeRecoveredAdaptiveIntervalMs,
   getTelegramFloodWaitInfo,
   getTelegramFloodWaitSeconds,
+  shouldTriggerAdaptiveRecovery,
 } from "@/lib/telegram/flood-wait";
 import { TELEGRAM_READ_INTERVAL_MS } from "@/lib/constants";
 import {
@@ -874,14 +878,15 @@ describe("processJob album policy", () => {
       vi.useRealTimers();
     }
   });
-  it("preserves already-copied album progress when FloodWait interrupts mid-album and recovers pacing after a success streak", async () => {
-    const messages = [10, 11, 12, 13, 14].map((id) =>
-      Object.assign(Object.create(Api.Message.prototype), {
+  it("preserves already-copied album progress when FloodWait interrupts mid-album and recovers pacing after a clean streak", async () => {
+    const messages = Array.from({ length: 12 }, (_, index) => {
+      const id = 10 + index;
+      return Object.assign(Object.create(Api.Message.prototype), {
         id,
         groupedId: id <= 12 ? "album-fw" : undefined,
         message: `msg-${id}`,
-      }) as Api.Message,
-    );
+      }) as Api.Message;
+    });
     const copied: string[] = [];
     let sendCalls = 0;
     const client = {
@@ -901,7 +906,7 @@ describe("processJob album policy", () => {
     const account = accountRepository.create({ label: "copy-flood-resume", phoneNumber: "+1000000097" })!;
     const created = jobRepository.create({
       accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
-      startMessageId: 10, endMessageId: 14, mode: "copy", jobOrder: "asc",
+      startMessageId: 10, endMessageId: 21, mode: "copy", jobOrder: "asc",
       albumStrategy: "full_group", delaySeconds: 0,
     })!;
 
@@ -916,31 +921,31 @@ describe("processJob album policy", () => {
       flood_wait_events: 1,
     });
     const backedOffInterval = accountRepository.getById(account.id)!.adaptive_interval_ms;
-    expect(backedOffInterval).toBeGreaterThan(0);
+    expect(backedOffInterval).toBe(3_000);
 
     // Clear cooldown and adaptive interval pacing delay via fake timers on resume.
     vi.useFakeTimers();
     try {
       const resumed = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
       const resumePromise = processJob(resumed, "test-worker", () => undefined);
-      await vi.advanceTimersByTimeAsync(20_000);
+      await vi.advanceTimersByTimeAsync(60_000);
       await resumePromise;
     } finally {
       vi.useRealTimers();
     }
 
-    // Resuming skips already-sent member 10 and sends 11, 12, 13, 14 without duplicating counts.
-    expect(copied).toEqual(["msg-10", "msg-11", "msg-12", "msg-13", "msg-14"]);
+    // Resuming skips already-sent member 10 and sends 11..21 without duplicating counts.
+    expect(copied).toEqual(Array.from({ length: 12 }, (_, index) => `msg-${10 + index}`));
     expect(jobRepository.getById(created.id)).toMatchObject({
       status: "completed",
-      total_messages: 5,
-      processed_messages: 5,
-      succeeded_messages: 5,
+      total_messages: 12,
+      processed_messages: 12,
+      succeeded_messages: 12,
       failed_messages: 0,
       skipped_messages: 0,
     });
-    // 4 consecutive successful sends (>= ADAPTIVE_RECOVERY_SUCCESS_STREAK) decayed adaptive pacing below the backed-off value.
-    expect(ADAPTIVE_RECOVERY_SUCCESS_STREAK).toBeLessThanOrEqual(4);
+    // 11 consecutive successful sends (>= ADAPTIVE_RECOVERY_SUCCESS_STREAK) decayed adaptive pacing below the backed-off value.
+    expect(ADAPTIVE_RECOVERY_SUCCESS_STREAK).toBeLessThanOrEqual(11);
     expect(accountRepository.getById(account.id)!.adaptive_interval_ms).toBeLessThan(backedOffInterval);
   });
 });
@@ -950,7 +955,7 @@ describe("resolveTelegramAttemptIntervalMs", () => {
     expect(resolveTelegramAttemptIntervalMs("read", 5_000, 0)).toBe(TELEGRAM_READ_INTERVAL_MS);
     expect(resolveTelegramAttemptIntervalMs("read", 100, 0)).toBe(100);
     expect(resolveTelegramAttemptIntervalMs("read", 0, 0)).toBe(0);
-    expect(resolveTelegramAttemptIntervalMs("read", 5_000, 4_000)).toBe(4_000);
+    expect(resolveTelegramAttemptIntervalMs("read", 5_000, 4_000)).toBe(1_000);
     expect(resolveTelegramAttemptIntervalMs("read", 5_000, 120_000)).toBe(ADAPTIVE_READ_BACKOFF_MAX_MS);
     expect(resolveTelegramAttemptIntervalMs("forward", 5_000, 0)).toBe(5_000);
     expect(resolveTelegramAttemptIntervalMs("send", 5_000, 8_000)).toBe(8_000);
@@ -1127,12 +1132,24 @@ describe("getTelegramFloodWaitSeconds", () => {
     expect(getTelegramFloodWaitSeconds(undefined)).toBeNull();
   });
 
-  it("adds cooldown buffer and computes monotonic backoff and full recovery", () => {
+  it("caps long FloodWait backoff reasonably and requires sustained clean sends to recover", () => {
     expect(computeFloodWaitCooldownMs(30)).toBe((30 + FLOOD_WAIT_COOLDOWN_BUFFER_SECONDS) * 1_000);
-    expect(computeNextAdaptiveIntervalMs({ currentAdaptiveMs: 0, configuredIntervalMs: 0, waitSeconds: 10 })).toBe(2_000);
-    expect(computeNextAdaptiveIntervalMs({ currentAdaptiveMs: 0, configuredIntervalMs: 1_000, waitSeconds: 120 })).toBe(12_000);
+    expect(computeNextAdaptiveIntervalMs({ currentAdaptiveMs: 0, configuredIntervalMs: 0, waitSeconds: 10 })).toBe(3_000);
+    expect(computeNextAdaptiveIntervalMs({ currentAdaptiveMs: 0, configuredIntervalMs: 2_000, waitSeconds: 2911 })).toBe(10_000);
+    // Repeated flood waits stay capped at ADAPTIVE_FLOOD_BACKOFF_MAX_MS (30s) rather than growing to 300s.
+    let interval = 0;
+    for (let hit = 0; hit < 10; hit += 1) {
+      interval = computeNextAdaptiveIntervalMs({ currentAdaptiveMs: interval, configuredIntervalMs: 2_000, waitSeconds: 2911 });
+    }
+    expect(interval).toBe(ADAPTIVE_FLOOD_BACKOFF_MAX_MS);
     expect(computeNextAdaptiveIntervalMs({ currentAdaptiveMs: 2_000, configuredIntervalMs: 2_000, waitSeconds: 30, kind: "slow_mode" })).toBe(30_000);
+
+    expect(shouldTriggerAdaptiveRecovery({ successfulSendStreak: 3, cleanWindowElapsedMs: 10_000 })).toBe(false);
+    expect(shouldTriggerAdaptiveRecovery({ successfulSendStreak: ADAPTIVE_RECOVERY_MIN_SENDS, cleanWindowElapsedMs: ADAPTIVE_RECOVERY_WINDOW_MS })).toBe(true);
+    expect(shouldTriggerAdaptiveRecovery({ successfulSendStreak: ADAPTIVE_RECOVERY_SUCCESS_STREAK, cleanWindowElapsedMs: 5_000 })).toBe(true);
+
     expect(computeRecoveredAdaptiveIntervalMs({ currentAdaptiveMs: 1_500, configuredIntervalMs: 2_000 })).toBe(0);
-    expect(computeRecoveredAdaptiveIntervalMs({ currentAdaptiveMs: 2_000, configuredIntervalMs: 0 })).toBe(1_500);
+    expect(computeRecoveredAdaptiveIntervalMs({ currentAdaptiveMs: 30_000, configuredIntervalMs: 2_000 })).toBe(27_000);
+    expect(computeRecoveredAdaptiveIntervalMs({ currentAdaptiveMs: 3_000, configuredIntervalMs: 0 })).toBe(2_400);
   });
 });

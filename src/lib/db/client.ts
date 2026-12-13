@@ -3,6 +3,7 @@ import { dirname, isAbsolute, resolve } from "node:path";
 import { mkdirSync } from "node:fs";
 import { getBaseEnv } from "@/lib/env";
 import { schemaStatements } from "@/lib/db/schema";
+import { ADAPTIVE_FLOOD_BACKOFF_MAX_MS } from "@/lib/telegram/flood-wait";
 
 function resolveDatabasePath() {
   const { DATABASE_URL } = getBaseEnv();
@@ -59,6 +60,12 @@ function runCompatibilityMigrations(db: Database.Database) {
        WHERE last_error_code = 'message_transfer_warn'
          AND last_error_message = 'Telegram did not return a target message id'`,
     ).run();
+    // Clamp any legacy over-inflated adaptive pacing (e.g. from linear waitMs * 0.1) on startup.
+    db.prepare(
+      `UPDATE telegram_accounts
+       SET adaptive_interval_ms = ?
+       WHERE adaptive_interval_ms > ?`,
+    ).run(ADAPTIVE_FLOOD_BACKOFF_MAX_MS, ADAPTIVE_FLOOD_BACKOFF_MAX_MS);
   })();
 }
 

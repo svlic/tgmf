@@ -3,11 +3,16 @@ const FLOOD_WAIT_SECONDS_PATTERN =
   /(?:FLOOD_WAIT_|FLOOD_PREMIUM_WAIT_|FLOOD_TEST_PHONE_WAIT_|SLOWMODE_WAIT_|A wait of )(\d+)/;
 
 export const FLOOD_WAIT_COOLDOWN_BUFFER_SECONDS = 2;
-export const ADAPTIVE_BACKOFF_MIN_BASE_MS = 1_000;
-export const ADAPTIVE_BACKOFF_MAX_MS = 300_000;
-export const ADAPTIVE_READ_BACKOFF_MAX_MS = 15_000;
+export const ADAPTIVE_BACKOFF_MIN_BASE_MS = 1_500;
+export const ADAPTIVE_FLOOD_BACKOFF_MAX_MS = 30_000;
+export const ADAPTIVE_SLOW_MODE_MAX_MS = 300_000;
+export const ADAPTIVE_READ_BACKOFF_MAX_MS = 5_000;
 export const ADAPTIVE_RECOVERY_MIN_STEP_MS = 500;
-export const ADAPTIVE_RECOVERY_SUCCESS_STREAK = 3;
+export const ADAPTIVE_RECOVERY_MAX_STEP_MS = 3_000;
+export const ADAPTIVE_RECOVERY_DECAY_RATIO = 0.2;
+export const ADAPTIVE_RECOVERY_SUCCESS_STREAK = 10;
+export const ADAPTIVE_RECOVERY_MIN_SENDS = 3;
+export const ADAPTIVE_RECOVERY_WINDOW_MS = 60_000;
 
 export type FloodWaitKind = "flood_wait" | "slow_mode";
 
@@ -103,11 +108,25 @@ export function computeFloodWaitCooldownMs(waitSeconds: number): number {
   return (normalizedSeconds + FLOOD_WAIT_COOLDOWN_BUFFER_SECONDS) * 1_000;
 }
 
+function getFloodWaitSeverityFloorMs(waitSeconds: number): number {
+  if (waitSeconds >= 600) {
+    return 10_000;
+  }
+  if (waitSeconds >= 120) {
+    return 6_000;
+  }
+  if (waitSeconds >= 30) {
+    return 4_000;
+  }
+  return 0;
+}
+
 /**
  * Compute the next adaptive send interval after a FloodWait/SlowModeWait.
- * - Uses a non-zero base even when delay_seconds=0 so backoff always activates.
- * - Scales smoothly with waitSeconds so a severe wait (e.g. 120s) steps up meaningfully
- *   instead of staying stuck at a tiny interval, while capping at ADAPTIVE_BACKOFF_MAX_MS.
+ * - Uses a bounded step (2x on first hit, 1.5x on repeat hits) and a modest wait-tier floor
+ *   so long server-side cooldowns (e.g. 2911s) never inflate per-message pacing to minutes.
+ * - Caps normal flood_wait backoff at 30s (unless configured delay is higher) while allowing
+ *   slow_mode to match the chat's slow-mode window up to 300s.
  */
 export function computeNextAdaptiveIntervalMs(input: {
   currentAdaptiveMs: number;
@@ -117,25 +136,44 @@ export function computeNextAdaptiveIntervalMs(input: {
 }): number {
   const current = Math.max(0, input.currentAdaptiveMs);
   const configured = Math.max(0, input.configuredIntervalMs);
-  const waitMs = Math.max(0, Math.ceil(input.waitSeconds) * 1_000);
+  const waitSeconds = Math.max(0, Math.ceil(input.waitSeconds));
 
   if (input.kind === "slow_mode") {
-    // SlowModeWait directly reports the target chat's slow-mode window; keep pacing at least waitSeconds.
-    const slowModeTarget = Math.max(current, configured, waitMs);
-    return Math.min(slowModeTarget, ADAPTIVE_BACKOFF_MAX_MS);
+    const slowModeTarget = Math.max(current, configured, waitSeconds * 1_000);
+    return Math.min(slowModeTarget, ADAPTIVE_SLOW_MODE_MAX_MS);
   }
 
+  const maxFloodAdaptiveMs = Math.min(
+    Math.max(ADAPTIVE_FLOOD_BACKOFF_MAX_MS, configured * 2),
+    ADAPTIVE_SLOW_MODE_MAX_MS,
+  );
   const baseMs = Math.max(current, configured, ADAPTIVE_BACKOFF_MIN_BASE_MS);
-  const doubledMs = baseMs * 2;
-  // Factor in severe waits gently (e.g., 60s wait -> >= 6s pacing; 300s wait -> >= 30s pacing).
-  const waitInformedFloorMs = Math.round(waitMs * 0.1);
-  return Math.min(Math.max(doubledMs, waitInformedFloorMs), ADAPTIVE_BACKOFF_MAX_MS);
+  const steppedMs = current > 0
+    ? Math.max(Math.round(baseMs * 1.5), baseMs + 1_000)
+    : Math.max(Math.round(baseMs * 2), configured + 2_000);
+  const severityFloorMs = getFloodWaitSeverityFloorMs(waitSeconds);
+  return Math.min(Math.max(steppedMs, severityFloorMs), maxFloodAdaptiveMs);
 }
 
 /**
- * Compute the recovered adaptive interval after a streak of successful sends.
- * Decays exponentially + linearly toward 0 (clearing the adaptive penalty once recovered),
- * and still works when configuredIntervalMs === 0.
+ * Decide whether an account has sustained enough clean sends to step down adaptive pacing.
+ * Requires either 10 consecutive sends (preventing rapid sawtooth re-flooding at fast rates)
+ * or at least 3 sends spanning 60s (so slow backed-off rates still recover smoothly).
+ */
+export function shouldTriggerAdaptiveRecovery(input: {
+  successfulSendStreak: number;
+  cleanWindowElapsedMs: number;
+}): boolean {
+  if (input.successfulSendStreak >= ADAPTIVE_RECOVERY_SUCCESS_STREAK) {
+    return true;
+  }
+  return input.successfulSendStreak >= ADAPTIVE_RECOVERY_MIN_SENDS
+    && input.cleanWindowElapsedMs >= ADAPTIVE_RECOVERY_WINDOW_MS;
+}
+
+/**
+ * Compute the recovered adaptive interval after a clean sending window.
+ * Decays gradually (20% bounded to [500ms, 3000ms]) and clears to 0 once at or below configured delay.
  */
 export function computeRecoveredAdaptiveIntervalMs(input: {
   currentAdaptiveMs: number;
@@ -147,12 +185,10 @@ export function computeRecoveredAdaptiveIntervalMs(input: {
   }
 
   const configured = Math.max(0, input.configuredIntervalMs);
-  const stepMs = Math.max(
-    ADAPTIVE_RECOVERY_MIN_STEP_MS,
-    Math.round(current * 0.25),
-    Math.round(configured * 0.5),
+  const stepMs = Math.min(
+    ADAPTIVE_RECOVERY_MAX_STEP_MS,
+    Math.max(ADAPTIVE_RECOVERY_MIN_STEP_MS, Math.round(current * ADAPTIVE_RECOVERY_DECAY_RATIO)),
   );
   const next = Math.max(0, current - stepMs);
-  // Once adaptive pacing is no stricter than the configured delay, clear it so delay=0 or lower-delay jobs aren't pinned.
   return next <= configured ? 0 : next;
 }
