@@ -26,7 +26,12 @@ import {
   MISSING_TARGET_MESSAGE_ERROR,
   partitionForwardDeliveries,
 } from "@/lib/telegram/transfer-outcome";
-import { getTelegramFloodWaitSeconds } from "@/lib/telegram/flood-wait";
+import { TELEGRAM_READ_INTERVAL_MS } from "@/lib/constants";
+import {
+  ADAPTIVE_READ_BACKOFF_MAX_MS,
+  ADAPTIVE_RECOVERY_SUCCESS_STREAK,
+  getTelegramFloodWaitInfo,
+} from "@/lib/telegram/flood-wait";
 import { AccountSendLimiter } from "@/lib/telegram/send-limiter";
 import { JobExecution, JobExecutionError } from "@/lib/telegram/job-execution";
 
@@ -76,7 +81,21 @@ export function shouldRecordTelegramSuccess(kind: TelegramAttemptKind): boolean 
   return kind !== "read";
 }
 
-const accountSendLimiter = new AccountSendLimiter(Date.now, sleep);
+export function resolveTelegramAttemptIntervalMs(
+  kind: TelegramAttemptKind,
+  configuredSendIntervalMs: number,
+  adaptiveIntervalMs: number,
+): number {
+  if (kind === "read") {
+    const readFloorMs = configuredSendIntervalMs > 0 ? Math.min(TELEGRAM_READ_INTERVAL_MS, configuredSendIntervalMs) : 0;
+    const boundedReadAdaptiveMs = Math.min(Math.max(0, adaptiveIntervalMs), ADAPTIVE_READ_BACKOFF_MAX_MS);
+    return Math.max(readFloorMs, boundedReadAdaptiveMs);
+  }
+  return Math.max(configuredSendIntervalMs, adaptiveIntervalMs);
+}
+
+const accountSendLimiter = new AccountSendLimiter(() => Date.now(), sleep);
+const accountReadLimiter = new AccountSendLimiter(() => Date.now(), sleep);
 
 export function resolveSyncJobFinalStatus(failedMessages: number): "completed" | "failed" {
   return failedMessages > 0 ? "failed" : "completed";
@@ -247,20 +266,6 @@ export async function refreshDialogs(accountId: string) {
   } finally {
     await client.disconnect();
   }
-}
-
-function buildMessageSequence(job: SyncJobRow) {
-  const values: number[] = [];
-  if (job.job_order === "asc") {
-    for (let id = job.start_message_id; id <= job.end_message_id; id += 1) {
-      values.push(id);
-    }
-  } else {
-    for (let id = job.end_message_id; id >= job.start_message_id; id -= 1) {
-      values.push(id);
-    }
-  }
-  return values;
 }
 
 function getGroupedIdKey(message: MessageLike) {
@@ -465,6 +470,135 @@ function isForwardableMessage(message: MessageLike): message is MessageLike & { 
   return message instanceof Api.Message && typeof message.id === "number";
 }
 
+const MESSAGE_HISTORY_PAGE_SIZE = 100;
+const SEARCH_PREFETCH_WINDOW = 100;
+const ALBUM_NEARBY_RADIUS = 10;
+const CONTROL_CHECK_INTERVAL_MS = 1_000;
+
+function normalizeFetchedMessages(fetched: unknown): MessageLike[] {
+  if (Array.isArray(fetched)) {
+    return fetched.flatMap((message) => (message ? [message as MessageLike] : []));
+  }
+  return fetched ? [fetched as MessageLike] : [];
+}
+
+function resolveCachedAlbumMessages(
+  job: SyncJobRow,
+  sourceMessage: MessageLike,
+  messagesById: ReadonlyMap<number, MessageLike>,
+  knownCompleteLowerBound: number | null,
+  knownCompleteUpperBound: number | null,
+  hasFullOutsideLowerMargin: boolean,
+  hasFullOutsideUpperMargin: boolean,
+): MessageLike[] | null {
+  const groupedId = getGroupedIdKey(sourceMessage);
+  const sourceMessageId = sourceMessage.id;
+  if (!groupedId || typeof sourceMessageId !== "number") {
+    return [sourceMessage];
+  }
+  if (knownCompleteLowerBound === null || knownCompleteUpperBound === null) {
+    return null;
+  }
+
+  const requiredLowerBound = Math.max(1, sourceMessageId - ALBUM_NEARBY_RADIUS);
+  const requiredUpperBound = sourceMessageId + ALBUM_NEARBY_RADIUS;
+  const lowerCovered = knownCompleteLowerBound <= requiredLowerBound
+    || (hasFullOutsideLowerMargin && requiredLowerBound < job.start_message_id);
+  const upperCovered = knownCompleteUpperBound >= requiredUpperBound
+    || (hasFullOutsideUpperMargin && requiredUpperBound > job.end_message_id);
+  if (!lowerCovered || !upperCovered) {
+    return null;
+  }
+
+  const members: MessageLike[] = [];
+  for (const message of messagesById.values()) {
+    if (
+      typeof message.id === "number"
+      && message.id >= requiredLowerBound
+      && message.id <= requiredUpperBound
+      && getGroupedIdKey(message) === groupedId
+      && (job.album_strategy === "full_group" || isMessageInJobRange(message, job))
+    ) {
+      members.push(message);
+    }
+  }
+
+  return members.length > 0 ? sortMessagesById(members) : [sourceMessage];
+}
+
+function countGapIds(
+  fromId: number,
+  toId: number,
+  terminalSourceIds: ReadonlySet<number>,
+): number {
+  if (fromId > toId) {
+    return 0;
+  }
+  let count = toId - fromId + 1;
+  if (terminalSourceIds.size === 0) {
+    return count;
+  }
+  if (terminalSourceIds.size <= count) {
+    for (const id of terminalSourceIds) {
+      if (id >= fromId && id <= toId) {
+        count -= 1;
+      }
+    }
+    return count;
+  }
+  for (let id = fromId; id <= toId; id += 1) {
+    if (terminalSourceIds.has(id)) {
+      count -= 1;
+    }
+  }
+  return count;
+}
+
+function findNextRangeCursor(
+  job: SyncJobRow,
+  terminalSourceIds: ReadonlySet<number>,
+  earliestNonTerminalId: number | null,
+): { cursorId: number | null; alreadyTerminalPrefixCount: number } {
+  const ascending = job.job_order === "asc";
+  const persistedResumeCursor = job.next_message_id;
+  let initialCursor = ascending ? job.start_message_id : job.end_message_id;
+
+  if (
+    typeof persistedResumeCursor === "number"
+    && persistedResumeCursor >= job.start_message_id
+    && persistedResumeCursor <= job.end_message_id
+  ) {
+    const hasEarlierNonTerminal = earliestNonTerminalId !== null && (
+      ascending
+        ? earliestNonTerminalId < persistedResumeCursor
+        : earliestNonTerminalId > persistedResumeCursor
+    );
+    if (!hasEarlierNonTerminal) {
+      initialCursor = persistedResumeCursor;
+    } else if (
+      earliestNonTerminalId >= job.start_message_id
+      && earliestNonTerminalId <= job.end_message_id
+    ) {
+      initialCursor = earliestNonTerminalId;
+    }
+  }
+
+  let cursorId = initialCursor;
+  let alreadyTerminalPrefixCount = 0;
+  while (
+    (ascending ? cursorId <= job.end_message_id : cursorId >= job.start_message_id)
+    && terminalSourceIds.has(cursorId)
+  ) {
+    cursorId += ascending ? 1 : -1;
+    alreadyTerminalPrefixCount += 1;
+  }
+  const inBounds = ascending ? cursorId <= job.end_message_id : cursorId >= job.start_message_id;
+  return {
+    cursorId: inBounds ? cursorId : null,
+    alreadyTerminalPrefixCount,
+  };
+}
+
 async function fetchAlbumMessages(
   client: Awaited<ReturnType<typeof createTelegramClient>>["client"],
   job: SyncJobRow,
@@ -479,8 +613,8 @@ async function fetchAlbumMessages(
 
   const nearby = await telegramAttempt("read", () =>
     client.getMessages(job.source_channel_ref, {
-      minId: Math.max(0, sourceMessageId - 10),
-      maxId: sourceMessageId + 10,
+      minId: Math.max(0, sourceMessageId - ALBUM_NEARBY_RADIUS),
+      maxId: sourceMessageId + ALBUM_NEARBY_RADIUS,
       limit: 25,
     }),
     [], "fetch_album",
@@ -634,11 +768,17 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
   // Surface even short waits to our scheduler instead of silently occupying the only Worker.
   client.floodSleepThreshold = 0;
   const configuredIntervalMs = job.delay_seconds * 1_000;
+  let successfulSendStreak = 0;
   const telegramAttempt: TelegramAttempt = async (kind, attempt, sourceMessageIds = [], phase = kind) => {
     const account = accountRepository.getById(job.account_id);
-    const minimumIntervalMs = Math.max(configuredIntervalMs, account?.adaptive_interval_ms ?? 0);
+    const minimumIntervalMs = resolveTelegramAttemptIntervalMs(
+      kind,
+      configuredIntervalMs,
+      account?.adaptive_interval_ms ?? 0,
+    );
+    const limiter = kind === "read" ? accountReadLimiter : accountSendLimiter;
     // Only one job executes in this Worker. Keep pacing separate from the network deadline.
-    await execution.run("rate_limit", () => accountSendLimiter.run(job.account_id, minimumIntervalMs, async () => undefined), {
+    await execution.run("rate_limit", () => limiter.run(job.account_id, minimumIntervalMs, async () => undefined), {
       timeoutMs: minimumIntervalMs + 10_000,
     });
     try {
@@ -658,22 +798,31 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         return attempt();
       }, { interruptible: kind === "read" && phase !== "download_media" });
       if (shouldRecordTelegramSuccess(kind)) {
-        accountRepository.recordTelegramSuccess(job.account_id, configuredIntervalMs);
+        successfulSendStreak += 1;
+        if (successfulSendStreak >= ADAPTIVE_RECOVERY_SUCCESS_STREAK) {
+          successfulSendStreak = 0;
+          accountRepository.recordTelegramSuccess(job.account_id, configuredIntervalMs);
+        }
       }
       return result;
     } catch (error) {
+      if (getTelegramFloodWaitInfo(error) !== null) {
+        successfulSendStreak = 0;
+      }
       if (error instanceof JobExecutionError && error.code === "operation_timeout" && kind !== "read") {
         // A lost response is not evidence of a failed send. Do not automatically resend it on resume.
         let uncertainCount = 0;
+        const uncertainRecords: Parameters<typeof transferRecordRepository.upsertMany>[0][number][] = [];
         for (const sourceMessageId of sourceMessageIds) {
           const existing = transferRecordRepository.getByJobAndSourceMessageId(job.id, sourceMessageId);
           if (existing && TERMINAL_TRANSFER_STATUSES.has(existing.status)) continue;
-          transferRecordRepository.upsert({
+          uncertainRecords.push({
             jobId: job.id, sourceMessageId, status: "warn",
             errorReason: "Send timed out; Telegram delivery is unknown. Check the target before retrying.",
           });
           uncertainCount += 1;
         }
+        transferRecordRepository.upsertMany(uncertainRecords);
         jobRepository.recordProgress(job.id, {
           nextMessageId: execution.sourceMessageId,
           skippedIncrement: uncertainCount,
@@ -688,48 +837,23 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
 
   try {
     await execution.run("connect", () => client.connect(), { interruptible: false });
-    let messageIds: number[];
-    if (job.selection === "search") {
-      const searchQuery = job.search_query?.trim() ?? "";
-      if (!searchQuery) {
-        throw new Error("search_query is required when selection is search");
-      }
-
-      messageIds = await collectSearchMessageIds({
-        searchQuery,
-        startMessageId: job.start_message_id,
-        endMessageId: job.end_message_id,
-        jobOrder: job.job_order,
-        fetchMessages: async (params) => {
-          const fetched = await telegramAttempt("read", () =>
-            client.getMessages(job.source_channel_ref, {
-              search: params.search,
-              minId: params.minId,
-              maxId: params.maxId,
-              reverse: params.reverse,
-            }),
-            [], "search",
-          );
-          return Array.from(fetched as Iterable<MessageLike | null | undefined>).flatMap((message) =>
-            message ? [message] : [],
-          );
-        },
-      });
-
-      jobRepository.setMessagePlan(job.id, {
-        totalMessages: messageIds.length,
-        nextMessageId: messageIds[0] ?? null,
-      });
-    } else {
-      messageIds = buildMessageSequence(job);
-    }
     const mediaFilter = new Set(parseAllowedMediaTypeList(job.allowed_media_types));
     const textFilter = parseMessageTextFilterFromJob(job);
+    const terminalSourceIds = transferRecordRepository.listTerminalSourceMessageIds(job.id);
     const groupedMessagesCache = new Map<string, MessageLike[]>();
-    const messageCache = new Map<number, MessageLike | null>();
-    const messagePrefetchWindow = 50;
     const alreadyTransferredFlushThreshold = 50;
     let pendingAlreadyTransferredCount = 0;
+    let lastControlCheckAt = 0;
+
+    const assertActiveThrottled = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastControlCheckAt < CONTROL_CHECK_INTERVAL_MS) {
+        return;
+      }
+      lastControlCheckAt = now;
+      execution.assertActive();
+      onHeartbeat();
+    };
 
     const flushAlreadyTransferredProgress = (nextMessageId: number | null) => {
       if (pendingAlreadyTransferredCount === 0) {
@@ -742,97 +866,53 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
       pendingAlreadyTransferredCount = 0;
     };
 
-    const populateMessageCache = (requestedIds: readonly number[], fetchedMessages: readonly MessageLike[]) => {
-      const fetchedById = new Map<number, MessageLike>();
-      fetchedMessages.forEach((message) => {
-        if (typeof message.id === "number") {
-          fetchedById.set(message.id, message);
-        }
-      });
-      requestedIds.forEach((requestedId) => {
-        messageCache.set(requestedId, fetchedById.get(requestedId) ?? null);
-      });
+    const markTerminal = (sourceMessageId: number) => {
+      terminalSourceIds.add(sourceMessageId);
     };
 
-    const prefetchMessages = async (startIndex: number) => {
-      const requestedIds = messageIds.slice(startIndex, startIndex + messagePrefetchWindow);
-      const uncachedIds = requestedIds.filter((candidateId) => !messageCache.has(candidateId));
-      if (uncachedIds.length === 0) {
-        return;
-      }
-
-      const fetched = await telegramAttempt("read", () =>
-        client.getMessages(job.source_channel_ref, { ids: uncachedIds }),
-        [], "fetch_messages",
-      );
-      const fetchedMessages = Array.isArray(fetched)
-        ? fetched.flatMap((message) => (message ? [message as MessageLike] : []))
-        : fetched
-          ? [fetched as MessageLike]
-          : [];
-      populateMessageCache(uncachedIds, fetchedMessages);
-    };
-
-    for (let index = 0; index < messageIds.length; index += 1) {
-      const messageId = messageIds[index];
-      const nextMessageId = messageIds[index + 1] ?? null;
+    const processExistingMessage = async (
+      sourceMessage: MessageLike & { id: number },
+      nextMessageId: number | null,
+      resolveAlbum: (message: MessageLike & { id: number }) => Promise<MessageLike[]>,
+    ): Promise<boolean> => {
+      const messageId = sourceMessage.id;
       execution.sourceMessageId = messageId;
       try {
-        execution.assertActive();
+        assertActiveThrottled();
       } catch (error) {
         flushAlreadyTransferredProgress(nextMessageId);
         throw error;
       }
-      onHeartbeat();
+
+      if (terminalSourceIds.has(messageId)) {
+        pendingAlreadyTransferredCount += 1;
+        if (pendingAlreadyTransferredCount >= alreadyTransferredFlushThreshold) {
+          flushAlreadyTransferredProgress(nextMessageId);
+        }
+        return false;
+      }
+
+      flushAlreadyTransferredProgress(nextMessageId);
 
       try {
-        const alreadyTransferred = transferRecordRepository.getByJobAndSourceMessageId(job.id, messageId);
-        if (alreadyTransferred && TERMINAL_TRANSFER_STATUSES.has(alreadyTransferred.status)) {
-          pendingAlreadyTransferredCount += 1;
-          if (pendingAlreadyTransferredCount >= alreadyTransferredFlushThreshold) {
-            flushAlreadyTransferredProgress(nextMessageId);
-          }
-          continue;
-        }
-
-        flushAlreadyTransferredProgress(nextMessageId);
-
-        await prefetchMessages(index);
-        const sourceMessage = messageCache.get(messageId) ?? null;
-        if (!sourceMessage?.id) {
-          transferRecordRepository.upsert({
-            jobId: job.id,
-            sourceMessageId: messageId,
-            status: "skipped",
-            errorReason: "Message not found",
-          });
-          jobRepository.recordProgress(job.id, {
-            nextMessageId,
-            skippedIncrement: 1,
-            localSkipsIncrement: 1,
-          });
-          continue;
-        }
-
         const groupedIdKey = getGroupedIdKey(sourceMessage);
-        let messagesToForward = groupedIdKey
-          ? (groupedMessagesCache.get(groupedIdKey) ?? [sourceMessage as MessageLike])
-          : [sourceMessage as MessageLike];
-        if (groupedIdKey && !groupedMessagesCache.has(groupedIdKey)) {
-          messagesToForward = await fetchAlbumMessages(client, job, sourceMessage as MessageLike, telegramAttempt);
-          groupedMessagesCache.set(groupedIdKey, messagesToForward);
-          messagesToForward.forEach((message) => {
-            if (typeof message.id === "number") {
-              messageCache.set(message.id, message);
-            }
-          });
+        let messagesToForward: MessageLike[] = [sourceMessage];
+        if (groupedIdKey) {
+          const cachedGroup = groupedMessagesCache.get(groupedIdKey);
+          if (cachedGroup) {
+            messagesToForward = cachedGroup;
+          } else {
+            messagesToForward = await resolveAlbum(sourceMessage);
+            groupedMessagesCache.set(groupedIdKey, messagesToForward);
+          }
         }
 
         let skippedByAlbumPolicy = 0;
+        const skippedAlbumRecords: Parameters<typeof transferRecordRepository.upsertMany>[0][number][] = [];
         if (job.album_strategy === "captioned_only" && groupedIdKey) {
           const partition = partitionCaptionedAlbumMessages(messagesToForward);
           if (partition.selected && partition.selected.id !== sourceMessage.id) {
-            continue;
+            return false;
           }
 
           partition.skipped.forEach((message) => {
@@ -840,21 +920,23 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
               return;
             }
             skippedByAlbumPolicy += 1;
-            transferRecordRepository.upsert({
+            skippedAlbumRecords.push({
               jobId: job.id,
               sourceMessageId: message.id,
               mediaGroupId: groupedIdKey,
               status: "skipped",
               errorReason: "Skipped by captioned_only policy",
             });
+            markTerminal(message.id);
           });
+          transferRecordRepository.upsertMany(skippedAlbumRecords);
           if (!partition.selected) {
             jobRepository.recordProgress(job.id, {
               nextMessageId,
               skippedIncrement: skippedByAlbumPolicy,
               localSkipsIncrement: skippedByAlbumPolicy,
             });
-            continue;
+            return false;
           }
           messagesToForward = [partition.selected];
         }
@@ -886,18 +968,21 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         const skippedByFilters = filterSkippedMessages.length;
         messagesToForward = textFilteredMessages.allowed;
 
+        const filterSkipRecords: Parameters<typeof transferRecordRepository.upsertMany>[0][number][] = [];
         filterSkippedMessages.forEach(({ message, reason }) => {
           if (!message.id) {
             return;
           }
-          transferRecordRepository.upsert({
+          filterSkipRecords.push({
             jobId: job.id,
             sourceMessageId: message.id,
             mediaGroupId: getGroupedIdKey(message),
             status: "skipped",
             errorReason: reason,
           });
+          markTerminal(message.id);
         });
+        transferRecordRepository.upsertMany(filterSkipRecords);
 
         if (job.mode === "copy") {
           if (filterSkippedMessages.some(({ message }) => message.id === messageId)) {
@@ -906,7 +991,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
               skippedIncrement: skippedByAlbumPolicy + (messagesToForward.length === 0 ? skippedByFilters : 0),
               localSkipsIncrement: skippedByAlbumPolicy + (messagesToForward.length === 0 ? skippedByFilters : 0),
             });
-            continue;
+            return false;
           }
         } else {
           if (messagesToForward.length === 0) {
@@ -915,43 +1000,48 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
               skippedIncrement: skippedByAlbumPolicy + skippedByFilters,
               localSkipsIncrement: skippedByAlbumPolicy + skippedByFilters,
             });
-            continue;
+            return false;
           }
         }
 
         if (job.mode === "forward") {
           const forwardResult = await forwardMessages(client, job, messagesToForward, telegramAttempt);
           const { delivered, undelivered } = partitionForwardDeliveries(forwardResult.sent);
-          delivered.forEach(({ sourceMessage, targetMessageId }) => {
-            transferRecordRepository.upsert({
+          const recordsToUpsert: Parameters<typeof transferRecordRepository.upsertMany>[0][number][] = [];
+          delivered.forEach(({ sourceMessage: forwardedMessage, targetMessageId }) => {
+            recordsToUpsert.push({
               jobId: job.id,
-              sourceMessageId: sourceMessage.id,
+              sourceMessageId: forwardedMessage.id,
               targetMessageId,
-              mediaGroupId: getGroupedIdKey(sourceMessage),
+              mediaGroupId: getGroupedIdKey(forwardedMessage),
               status: "sent",
             });
+            markTerminal(forwardedMessage.id);
           });
-          undelivered.forEach(({ sourceMessage }) => {
-            transferRecordRepository.upsert({
+          undelivered.forEach(({ sourceMessage: unmappedMessage }) => {
+            recordsToUpsert.push({
               jobId: job.id,
-              sourceMessageId: sourceMessage.id,
-              mediaGroupId: getGroupedIdKey(sourceMessage),
+              sourceMessageId: unmappedMessage.id,
+              mediaGroupId: getGroupedIdKey(unmappedMessage),
               status: "warn",
               errorReason: MISSING_TARGET_MESSAGE_ERROR,
             });
+            markTerminal(unmappedMessage.id);
           });
           forwardResult.skipped.forEach((message) => {
             if (!message.id) {
               return;
             }
-            transferRecordRepository.upsert({
+            recordsToUpsert.push({
               jobId: job.id,
               sourceMessageId: message.id,
               mediaGroupId: getGroupedIdKey(message),
               status: "skipped",
               errorReason: "Skipped because message is not forwardable",
             });
+            markTerminal(message.id);
           });
+          transferRecordRepository.upsertMany(recordsToUpsert);
           jobRepository.recordProgress(job.id, {
             nextMessageId,
             succeededIncrement: delivered.length,
@@ -966,7 +1056,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
               responseCount: forwardResult.responseCount,
               mappedCount: delivered.length,
               unmappedCount: undelivered.length,
-              sourceMessageIdSample: forwardResult.sent.slice(0, 5).map(({ sourceMessage }) => sourceMessage.id),
+              sourceMessageIdSample: forwardResult.sent.slice(0, 5).map(({ sourceMessage: item }) => item.id),
               sourceMessageIdsOmitted: Math.max(0, forwardResult.sent.length - 5),
               mappedTargetMessageIdSample: delivered.slice(0, 5).map(({ targetMessageId }) => targetMessageId),
               mappedTargetMessageIdsOmitted: Math.max(0, delivered.length - 5),
@@ -981,11 +1071,11 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             jobRepository.recordProgress(job.id, {
               nextMessageId,
             });
-            continue;
+            return false;
           }
 
           const pendingCopyMessages = filterCopyMessagesPendingTransfer(copyableMessages, (sourceMessageId) =>
-            transferRecordRepository.getByJobAndSourceMessageId(job.id, sourceMessageId),
+            terminalSourceIds.has(sourceMessageId) ? { status: "sent" } : null,
           );
 
           let copiedCount = 0;
@@ -1009,6 +1099,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
                   mediaGroupId: getGroupedIdKey(copyableMessage),
                   status: "sent",
                 });
+                markTerminal(copyableMessage.id);
               } else {
                 copySkippedCount += 1;
                 transferRecordRepository.upsert({
@@ -1018,19 +1109,18 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
                   status: "warn",
                   errorReason: copyOutcome.errorReason,
                 });
+                markTerminal(copyableMessage.id);
               }
             } catch (copyError) {
-              if (copyError instanceof JobExecutionError) {
-                // Preserve already-confirmed members when control changes or a later member times out.
+              if (copyError instanceof JobExecutionError || getTelegramFloodWaitInfo(copyError) !== null) {
+                // Preserve already-confirmed members when control changes, FloodWait interrupts, or a later member times out.
                 jobRepository.recordProgress(job.id, {
                   nextMessageId: messageId,
                   succeededIncrement: copiedCount,
                   failedIncrement: copyFailureCount,
                   skippedIncrement: skippedByAlbumPolicy + skippedByFilters + copySkippedCount,
+                  localSkipsIncrement: skippedByAlbumPolicy + skippedByFilters,
                 });
-                throw copyError;
-              }
-              if (getTelegramFloodWaitSeconds(copyError) !== null) {
                 throw copyError;
               }
 
@@ -1056,19 +1146,21 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             lastErrorMessage: lastCopyError,
           });
         }
-      } catch (error) { // no-excuse-ok: catch - Telegram RPC errors are narrowed by getTelegramFloodWaitSeconds.
+        return false;
+      } catch (error) { // no-excuse-ok: catch - Telegram RPC errors are narrowed by getTelegramFloodWaitInfo.
         if (error instanceof JobExecutionError) throw error;
-        const floodWaitSeconds = getTelegramFloodWaitSeconds(error);
-        if (floodWaitSeconds !== null) {
+        const floodWait = getTelegramFloodWaitInfo(error);
+        if (floodWait !== null) {
           const errorMessage = safeErrorMessage(error);
           jobRepository.deferForFloodWait({
             jobId: job.id,
             accountId: job.account_id,
             workerId,
-            waitSeconds: floodWaitSeconds,
+            waitSeconds: floodWait.seconds,
+            kind: floodWait.kind,
             errorMessage,
           });
-          return;
+          return true;
         }
 
         flushAlreadyTransferredProgress(nextMessageId);
@@ -1085,6 +1177,344 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
           lastErrorCode: "message_transfer_failed",
           lastErrorMessage: errorMessage,
         });
+        return false;
+      }
+    };
+
+    if (job.selection === "search") {
+      const searchQuery = job.search_query?.trim() ?? "";
+      if (!searchQuery) {
+        throw new Error("search_query is required when selection is search");
+      }
+
+      const messageIds = await collectSearchMessageIds({
+        searchQuery,
+        startMessageId: job.start_message_id,
+        endMessageId: job.end_message_id,
+        jobOrder: job.job_order,
+        fetchMessages: async (params) => {
+          const fetched = await telegramAttempt("read", () =>
+            client.getMessages(job.source_channel_ref, {
+              search: params.search,
+              minId: params.minId,
+              maxId: params.maxId,
+              reverse: params.reverse,
+            }),
+            [], "search",
+          );
+          return Array.from(fetched as Iterable<MessageLike | null | undefined>).flatMap((message) =>
+            message ? [message] : [],
+          );
+        },
+      });
+
+      jobRepository.setMessagePlan(job.id, {
+        totalMessages: messageIds.length,
+        nextMessageId: messageIds[0] ?? null,
+      });
+
+      const messageCache = new Map<number, MessageLike | null>();
+      const populateMessageCache = (requestedIds: readonly number[], fetchedMessages: readonly MessageLike[]) => {
+        const fetchedById = new Map<number, MessageLike>();
+        fetchedMessages.forEach((message) => {
+          if (typeof message.id === "number") {
+            fetchedById.set(message.id, message);
+          }
+        });
+        requestedIds.forEach((requestedId) => {
+          messageCache.set(requestedId, fetchedById.get(requestedId) ?? null);
+        });
+      };
+
+      const prefetchSearchMessages = async (startIndex: number) => {
+        const uncachedIds: number[] = [];
+        for (let cursor = startIndex; cursor < messageIds.length && uncachedIds.length < SEARCH_PREFETCH_WINDOW; cursor += 1) {
+          const candidateId = messageIds[cursor];
+          if (terminalSourceIds.has(candidateId) || messageCache.has(candidateId)) {
+            continue;
+          }
+          uncachedIds.push(candidateId);
+        }
+        if (uncachedIds.length === 0) {
+          return;
+        }
+
+        const fetched = await telegramAttempt("read", () =>
+          client.getMessages(job.source_channel_ref, { ids: uncachedIds }),
+          [], "fetch_messages",
+        );
+        populateMessageCache(uncachedIds, normalizeFetchedMessages(fetched));
+      };
+
+      for (let index = 0; index < messageIds.length; index += 1) {
+        const messageId = messageIds[index];
+        const nextMessageId = messageIds[index + 1] ?? null;
+        execution.sourceMessageId = messageId;
+
+        if (terminalSourceIds.has(messageId)) {
+          try {
+            assertActiveThrottled();
+          } catch (error) {
+            flushAlreadyTransferredProgress(nextMessageId);
+            throw error;
+          }
+          pendingAlreadyTransferredCount += 1;
+          if (pendingAlreadyTransferredCount >= alreadyTransferredFlushThreshold) {
+            flushAlreadyTransferredProgress(nextMessageId);
+          }
+          continue;
+        }
+
+        try {
+          assertActiveThrottled();
+        } catch (error) {
+          flushAlreadyTransferredProgress(nextMessageId);
+          throw error;
+        }
+        flushAlreadyTransferredProgress(nextMessageId);
+
+        await prefetchSearchMessages(index);
+        const sourceMessage = messageCache.get(messageId) ?? null;
+        if (!sourceMessage?.id) {
+          transferRecordRepository.upsert({
+            jobId: job.id,
+            sourceMessageId: messageId,
+            status: "skipped",
+            errorReason: "Message not found",
+          });
+          markTerminal(messageId);
+          jobRepository.recordProgress(job.id, {
+            nextMessageId,
+            skippedIncrement: 1,
+            localSkipsIncrement: 1,
+          });
+          continue;
+        }
+
+        const deferred = await processExistingMessage(
+          sourceMessage as MessageLike & { id: number },
+          nextMessageId,
+          async (message) => {
+            const albumMessages = await fetchAlbumMessages(client, job, message, telegramAttempt);
+            albumMessages.forEach((member) => {
+              if (typeof member.id === "number") {
+                messageCache.set(member.id, member);
+              }
+            });
+            return albumMessages;
+          },
+        );
+        if (deferred) {
+          return;
+        }
+      }
+    } else {
+      const ascending = job.job_order === "asc";
+      const earliestNonTerminalId = transferRecordRepository.getEarliestNonTerminalSourceMessageId(job.id, job.job_order);
+      const startCursor = findNextRangeCursor(job, terminalSourceIds, earliestNonTerminalId);
+      let rangeCursor = startCursor.cursorId;
+      if (startCursor.alreadyTerminalPrefixCount > 0) {
+        jobRepository.recordProgress(job.id, { nextMessageId: rangeCursor });
+      }
+
+      // Range jobs page existing messages via GetHistory so large deleted-ID gaps cost one read
+      // instead of probing every missing ID in chunks, and albums fully covered by the page avoid extra RPCs.
+      const albumBoundaryMargin = job.album_strategy === "full_group" ? ALBUM_NEARBY_RADIUS : 0;
+      const seenHistoryMessagesById = new Map<number, MessageLike & { id: number }>();
+      let seenHistoryLowerBound: number | null = null;
+      let seenHistoryUpperBound: number | null = null;
+      while (rangeCursor !== null) {
+        execution.sourceMessageId = rangeCursor;
+        assertActiveThrottled(true);
+
+        const isFirstAscPage = ascending && rangeCursor === job.start_message_id;
+        const isFirstDescPage = !ascending && rangeCursor === job.end_message_id;
+        const requestLowerBound = ascending
+          ? Math.max(1, rangeCursor - (isFirstAscPage ? albumBoundaryMargin : 0))
+          : Math.max(1, job.start_message_id - albumBoundaryMargin);
+        const requestUpperBound = ascending
+          ? job.end_message_id + albumBoundaryMargin
+          : rangeCursor + (isFirstDescPage ? albumBoundaryMargin : 0);
+
+        const fetched = await telegramAttempt("read", () =>
+          client.getMessages(job.source_channel_ref, {
+            minId: Math.max(0, requestLowerBound - 1),
+            maxId: requestUpperBound + 1,
+            limit: MESSAGE_HISTORY_PAGE_SIZE,
+            reverse: ascending,
+          }),
+          [], "fetch_messages",
+        );
+
+        const rawPageMessages = normalizeFetchedMessages(fetched).filter(
+          (candidate): candidate is MessageLike & { id: number } => typeof candidate.id === "number",
+        );
+        const rawInRequestWindow = rawPageMessages.filter(
+          (candidate) => candidate.id >= requestLowerBound && candidate.id <= requestUpperBound,
+        );
+        const pageReachedEnd = rawInRequestWindow.length < MESSAGE_HISTORY_PAGE_SIZE;
+
+        for (const candidate of rawInRequestWindow) {
+          seenHistoryMessagesById.set(candidate.id, candidate);
+        }
+
+        const rawSorted = [...rawInRequestWindow].sort((left, right) =>
+          ascending ? left.id - right.id : right.id - left.id,
+        );
+        const pageCoveredLowerBound = ascending
+          ? requestLowerBound
+          : pageReachedEnd
+            ? requestLowerBound
+            : (rawSorted[rawSorted.length - 1]?.id ?? requestLowerBound);
+        const pageCoveredUpperBound = ascending
+          ? pageReachedEnd
+            ? requestUpperBound
+            : (rawSorted[rawSorted.length - 1]?.id ?? requestUpperBound)
+          : requestUpperBound;
+
+        if (seenHistoryLowerBound === null || seenHistoryUpperBound === null) {
+          seenHistoryLowerBound = pageCoveredLowerBound;
+          seenHistoryUpperBound = pageCoveredUpperBound;
+        } else if (
+          pageCoveredLowerBound <= seenHistoryUpperBound + 1
+          && pageCoveredUpperBound >= seenHistoryLowerBound - 1
+        ) {
+          seenHistoryLowerBound = Math.min(seenHistoryLowerBound, pageCoveredLowerBound);
+          seenHistoryUpperBound = Math.max(seenHistoryUpperBound, pageCoveredUpperBound);
+        } else {
+          seenHistoryLowerBound = pageCoveredLowerBound;
+          seenHistoryUpperBound = pageCoveredUpperBound;
+        }
+
+        const pageMessagesById = new Map<number, MessageLike & { id: number }>();
+        for (const candidate of rawInRequestWindow) {
+          if (candidate.id < job.start_message_id || candidate.id > job.end_message_id) {
+            continue;
+          }
+          if (ascending && candidate.id < rangeCursor) {
+            continue;
+          }
+          if (!ascending && candidate.id > rangeCursor) {
+            continue;
+          }
+          pageMessagesById.set(candidate.id, candidate);
+        }
+
+        const pageMessages = [...pageMessagesById.values()].sort((left, right) =>
+          ascending ? left.id - right.id : right.id - left.id,
+        );
+
+        if (pageMessages.length === 0) {
+          const remainingMissingCount = ascending
+            ? countGapIds(rangeCursor, job.end_message_id, terminalSourceIds)
+            : countGapIds(job.start_message_id, rangeCursor, terminalSourceIds);
+          if (remainingMissingCount > 0) {
+            jobRepository.recordProgress(job.id, {
+              nextMessageId: null,
+              skippedIncrement: remainingMissingCount,
+              localSkipsIncrement: remainingMissingCount,
+            });
+          } else {
+            jobRepository.recordProgress(job.id, { nextMessageId: null });
+          }
+          break;
+        }
+
+        const firstIdInPage = pageMessages[0].id;
+        const lastIdInPage = pageMessages[pageMessages.length - 1].id;
+        const hasFullOutsideLowerMargin = albumBoundaryMargin === 0 || (seenHistoryLowerBound !== null && seenHistoryLowerBound <= Math.max(1, job.start_message_id - ALBUM_NEARBY_RADIUS));
+        const hasFullOutsideUpperMargin = albumBoundaryMargin === 0 || (seenHistoryUpperBound !== null && seenHistoryUpperBound >= job.end_message_id + ALBUM_NEARBY_RADIUS);
+
+        // Every message ID inside [pageCoveredLowerBound, pageCoveredUpperBound] not in pageMessagesById does not exist.
+        for (let pageIndex = 0; pageIndex < pageMessages.length; pageIndex += 1) {
+          const sourceMessage = pageMessages[pageIndex];
+          if (rangeCursor !== null) {
+            const gapFrom = ascending ? rangeCursor : sourceMessage.id + 1;
+            const gapTo = ascending ? sourceMessage.id - 1 : rangeCursor;
+            const missingGapCount = countGapIds(gapFrom, gapTo, terminalSourceIds);
+            if (missingGapCount > 0) {
+              jobRepository.recordProgress(job.id, {
+                nextMessageId: sourceMessage.id,
+                skippedIncrement: missingGapCount,
+                localSkipsIncrement: missingGapCount,
+              });
+            }
+          }
+
+          const nextCursorAfterMessage = ascending
+            ? sourceMessage.id < job.end_message_id ? sourceMessage.id + 1 : null
+            : sourceMessage.id > job.start_message_id ? sourceMessage.id - 1 : null;
+
+          const deferred = await processExistingMessage(
+            sourceMessage,
+            nextCursorAfterMessage,
+            async (message) => {
+              const cachedAlbum = resolveCachedAlbumMessages(
+                job,
+                message,
+                seenHistoryMessagesById,
+                seenHistoryLowerBound,
+                seenHistoryUpperBound,
+                hasFullOutsideLowerMargin,
+                hasFullOutsideUpperMargin,
+              );
+              if (cachedAlbum) {
+                return cachedAlbum;
+              }
+              return fetchAlbumMessages(client, job, message, telegramAttempt);
+            },
+          );
+          if (deferred) {
+            return;
+          }
+
+          rangeCursor = nextCursorAfterMessage;
+        }
+
+        // Bound memory for long ranges: retain only a trailing window needed for cross-page album resolution.
+        if (seenHistoryMessagesById.size > MESSAGE_HISTORY_PAGE_SIZE * 2) {
+          const keepBoundary = ascending
+            ? lastIdInPage - ALBUM_NEARBY_RADIUS * 2
+            : lastIdInPage + ALBUM_NEARBY_RADIUS * 2;
+          for (const cachedId of seenHistoryMessagesById.keys()) {
+            if (ascending ? cachedId < keepBoundary : cachedId > keepBoundary) {
+              seenHistoryMessagesById.delete(cachedId);
+            }
+          }
+          if (ascending && seenHistoryLowerBound !== null) {
+            seenHistoryLowerBound = Math.max(seenHistoryLowerBound, keepBoundary);
+          } else if (!ascending && seenHistoryUpperBound !== null) {
+            seenHistoryUpperBound = Math.min(seenHistoryUpperBound, keepBoundary);
+          }
+        }
+
+        if (pageReachedEnd) {
+          if (rangeCursor !== null) {
+            const trailingMissingCount = ascending
+              ? countGapIds(rangeCursor, job.end_message_id, terminalSourceIds)
+              : countGapIds(job.start_message_id, rangeCursor, terminalSourceIds);
+            if (trailingMissingCount > 0) {
+              jobRepository.recordProgress(job.id, {
+                nextMessageId: null,
+                skippedIncrement: trailingMissingCount,
+                localSkipsIncrement: trailingMissingCount,
+              });
+            }
+          }
+          rangeCursor = null;
+        } else if (rangeCursor !== null) {
+          while (rangeCursor !== null && terminalSourceIds.has(rangeCursor)) {
+            rangeCursor = ascending
+              ? rangeCursor < job.end_message_id ? rangeCursor + 1 : null
+              : rangeCursor > job.start_message_id ? rangeCursor - 1 : null;
+          }
+        }
+        // Guard against any non-progressing mock/server response repeating the same boundary ID.
+        if (rangeCursor !== null && ((ascending && rangeCursor <= firstIdInPage) || (!ascending && rangeCursor >= firstIdInPage))) {
+          rangeCursor = ascending
+            ? lastIdInPage < job.end_message_id ? lastIdInPage + 1 : null
+            : lastIdInPage > job.start_message_id ? lastIdInPage - 1 : null;
+        }
       }
     }
 
@@ -1104,11 +1534,11 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
     });
   } catch (error) {
     // Setup/search can also encounter FloodWait, before entering the message loop.
-    const floodWaitSeconds = getTelegramFloodWaitSeconds(error);
-    if (floodWaitSeconds !== null) {
+    const floodWait = getTelegramFloodWaitInfo(error);
+    if (floodWait !== null) {
       jobRepository.deferForFloodWait({
         jobId: job.id, accountId: job.account_id, workerId,
-        waitSeconds: floodWaitSeconds, errorMessage: safeErrorMessage(error),
+        waitSeconds: floodWait.seconds, kind: floodWait.kind, errorMessage: safeErrorMessage(error),
       });
       return;
     }

@@ -18,6 +18,12 @@ import type {
 } from "@/lib/types";
 import { generateId, nowIso } from "@/lib/utils";
 import { systemErrorFields, systemLog } from "@/lib/logger";
+import {
+  computeFloodWaitCooldownMs,
+  computeNextAdaptiveIntervalMs,
+  computeRecoveredAdaptiveIntervalMs,
+  type FloodWaitKind,
+} from "@/lib/telegram/flood-wait";
 
 function logControlWorkerSnapshot(jobId: string) {
   // Optional diagnostics must not turn an accepted control action into an API failure.
@@ -76,11 +82,26 @@ export const accountRepository = {
     );
   },
   recordTelegramSuccess(id: string, configuredIntervalMs: number) {
+    const account = this.getById(id);
+    if (!account) {
+      return;
+    }
+    const nextAdaptiveIntervalMs = computeRecoveredAdaptiveIntervalMs({
+      currentAdaptiveMs: account.adaptive_interval_ms,
+      configuredIntervalMs,
+    });
+    if (nextAdaptiveIntervalMs === account.adaptive_interval_ms && account.flood_wait_until === null) {
+      return;
+    }
+    const now = nowIso();
+    const expiredFloodWait = account.flood_wait_until !== null && account.flood_wait_until <= now;
     getDb().prepare(
       `UPDATE telegram_accounts
-       SET adaptive_interval_ms = MAX(?, adaptive_interval_ms - ?), updated_at = ?
+       SET adaptive_interval_ms = ?,
+           flood_wait_until = CASE WHEN ? THEN NULL ELSE flood_wait_until END,
+           updated_at = ?
        WHERE id = ?`,
-    ).run(configuredIntervalMs, configuredIntervalMs, nowIso(), id);
+    ).run(nextAdaptiveIntervalMs, expiredFloodWait ? 1 : 0, now, id);
   },
   create(input: AccountInput) {
     const id = generateId("acct");
@@ -457,10 +478,12 @@ export const jobRepository = {
     workerId: string;
     waitSeconds: number;
     errorMessage: string;
+    kind?: FloodWaitKind;
   }) {
     const now = new Date();
     const updatedAt = now.toISOString();
-    const floodWaitUntil = new Date(now.getTime() + input.waitSeconds * 1000).toISOString();
+    const cooldownMs = computeFloodWaitCooldownMs(input.waitSeconds);
+    const floodWaitUntil = new Date(now.getTime() + cooldownMs).toISOString();
     return getDb().transaction(() => {
       const jobUpdate = getDb().prepare(
         `UPDATE sync_jobs
@@ -481,10 +504,12 @@ export const jobRepository = {
         throw new Error("Job not found");
       }
       const configuredIntervalMs = job.delay_seconds * 1_000;
-      const adaptiveIntervalMs = Math.min(
-        Math.max(account.adaptive_interval_ms, configuredIntervalMs) * 2,
-        300_000,
-      );
+      const adaptiveIntervalMs = computeNextAdaptiveIntervalMs({
+        currentAdaptiveMs: account.adaptive_interval_ms,
+        configuredIntervalMs,
+        waitSeconds: input.waitSeconds,
+        kind: input.kind,
+      });
       getDb().prepare(
         `UPDATE telegram_accounts
          SET flood_wait_until = CASE
@@ -509,7 +534,8 @@ export const jobRepository = {
       );
       systemLog("warn", "job_flood_wait", {
         jobId: input.jobId, accountId: input.accountId, workerId: input.workerId,
-        waitSeconds: input.waitSeconds, adaptiveIntervalMs, floodWaitUntil,
+        kind: input.kind ?? "flood_wait",
+        waitSeconds: input.waitSeconds, cooldownMs, adaptiveIntervalMs, floodWaitUntil,
       });
       return true;
     })();
@@ -640,6 +666,71 @@ export const transferRecordRepository = {
         .prepare(`SELECT * FROM message_transfer_records WHERE job_id = ? AND source_message_id = ?`)
         .get(jobId, sourceMessageId) as MessageTransferRecordRow | undefined) ?? null
     );
+  },
+
+  listTerminalSourceMessageIds(jobId: string) {
+    const rows = getDb()
+      .prepare(
+        `SELECT source_message_id FROM message_transfer_records
+         WHERE job_id = ? AND status IN ('sent', 'warn', 'skipped')`,
+      )
+      .all(jobId) as Array<{ source_message_id: number }>;
+    return new Set(rows.map((row) => row.source_message_id));
+  },
+
+  getEarliestNonTerminalSourceMessageId(jobId: string, order: SyncJobRow["job_order"]) {
+    const direction = order === "asc" ? "ASC" : "DESC";
+    const row = getDb()
+      .prepare(
+        `SELECT source_message_id FROM message_transfer_records
+         WHERE job_id = ? AND status NOT IN ('sent', 'warn', 'skipped')
+         ORDER BY source_message_id ${direction}
+         LIMIT 1`,
+      )
+      .get(jobId) as { source_message_id: number } | undefined;
+    return row?.source_message_id ?? null;
+  },
+
+  upsertMany(inputs: ReadonlyArray<{
+    jobId: string;
+    sourceMessageId: number;
+    targetMessageId?: number | null;
+    mediaGroupId?: string | null;
+    status: MessageTransferRecordRow["status"];
+    errorReason?: string | null;
+  }>) {
+    if (inputs.length === 0) {
+      return;
+    }
+
+    const now = nowIso();
+    const statement = getDb().prepare(
+      `INSERT INTO message_transfer_records (
+        id, job_id, source_message_id, target_message_id, media_group_id, status, error_reason, processed_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(job_id, source_message_id)
+      DO UPDATE SET target_message_id = excluded.target_message_id,
+                    media_group_id = excluded.media_group_id,
+                    status = excluded.status,
+                    error_reason = excluded.error_reason,
+                    processed_at = excluded.processed_at`,
+    );
+    const transaction = getDb().transaction((rows: typeof inputs) => {
+      for (const input of rows) {
+        statement.run(
+          generateId("rec"),
+          input.jobId,
+          input.sourceMessageId,
+          input.targetMessageId ?? null,
+          input.mediaGroupId ?? null,
+          input.status,
+          input.errorReason ?? null,
+          now,
+          now,
+        );
+      }
+    });
+    transaction(inputs);
   },
 
   upsert(input: {

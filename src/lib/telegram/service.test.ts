@@ -2,6 +2,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { access, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { Api } from "telegram/tl";
+import { FloodWaitError, SlowModeWaitError } from "telegram/errors";
 import type { CustomFile } from "telegram/client/uploads";
 import { getDb } from "@/lib/db/client";
 import { accountRepository, jobRepository, transferRecordRepository } from "@/lib/db/repositories";
@@ -9,12 +10,23 @@ import {
   partitionCaptionedAlbumMessages,
   type CaptionSelectableMessage,
 } from "@/lib/telegram/album-policy";
-import { getTelegramFloodWaitSeconds } from "@/lib/telegram/flood-wait";
+import {
+  ADAPTIVE_READ_BACKOFF_MAX_MS,
+  ADAPTIVE_RECOVERY_SUCCESS_STREAK,
+  FLOOD_WAIT_COOLDOWN_BUFFER_SECONDS,
+  computeFloodWaitCooldownMs,
+  computeNextAdaptiveIntervalMs,
+  computeRecoveredAdaptiveIntervalMs,
+  getTelegramFloodWaitInfo,
+  getTelegramFloodWaitSeconds,
+} from "@/lib/telegram/flood-wait";
+import { TELEGRAM_READ_INTERVAL_MS } from "@/lib/constants";
 import {
   filterCopyMessagesPendingTransfer,
   mapForwardResponse,
   processJob,
   resolveSyncJobFinalStatus,
+  resolveTelegramAttemptIntervalMs,
   shouldRecordTelegramSuccess,
 } from "@/lib/telegram/service";
 
@@ -228,23 +240,25 @@ describe("processJob album policy", () => {
   it("allows a pacing wait longer than the network deadline", async () => {
     vi.useFakeTimers();
     try {
-      const message = Object.assign(Object.create(Api.Message.prototype), { id: 10, message: "text" }) as Api.Message;
+      const messages = [10, 11].map((id) =>
+        Object.assign(Object.create(Api.Message.prototype), { id, message: "text" }) as Api.Message,
+      );
       const account = accountRepository.create({ label: "slow-pacing", phoneNumber: "+10000000074" })!;
       const created = jobRepository.create({
         accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
-        startMessageId: 10, endMessageId: 10, mode: "forward", jobOrder: "asc",
+        startMessageId: 10, endMessageId: 11, mode: "forward", jobOrder: "asc",
         albumStrategy: "full_group", delaySeconds: 150,
       })!;
       const client = {
         connect: async () => undefined, disconnect: async () => undefined,
-        getMessages: async () => [message], forwardMessages: async () => [{ id: 110 }],
+        getMessages: async () => messages, forwardMessages: async (_peer: string, options: { messages: number[] }) => options.messages.map((id) => ({ id: id + 100 })),
       };
       vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
       const job = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
       const result = processJob(job, "test-worker", () => undefined);
       await vi.advanceTimersByTimeAsync(150_000);
       await result;
-      expect(jobRepository.getById(job.id)).toMatchObject({ status: "completed", succeeded_messages: 1 });
+      expect(jobRepository.getById(job.id)).toMatchObject({ status: "completed", succeeded_messages: 2 });
     } finally {
       vi.useRealTimers();
     }
@@ -586,6 +600,361 @@ describe("processJob album policy", () => {
       });
     }
   }
+
+  it.each(["asc", "desc"] as const)("pages range transfers in %s order across large deleted-ID gaps without per-hole RPCs or album refetches", async (jobOrder) => {
+    const messages = [
+      { id: 100, groupedId: "g1", message: "album 1" },
+      { id: 101, groupedId: "g1", message: "" },
+      { id: 102, groupedId: "g1", message: "" },
+      { id: 50_000, message: "after huge gap" },
+      { id: 50_010, groupedId: "g2", message: "album 2" },
+      { id: 50_011, groupedId: "g2", message: "" },
+    ].map((message) => Object.assign(Object.create(Api.Message.prototype), message) as Api.Message);
+
+    const getMessageCalls: Array<Record<string, unknown>> = [];
+    const deliveries: number[][] = [];
+    const client = {
+      connect: async () => undefined,
+      disconnect: async () => undefined,
+      getMessages: async (_peer: string, options: { minId?: number; maxId?: number; limit?: number; reverse?: boolean }) => {
+        getMessageCalls.push(options);
+        const filtered = messages.filter((message) =>
+          (options.minId === undefined || message.id > options.minId)
+          && (options.maxId === undefined || message.id < options.maxId),
+        );
+        const ordered = options.reverse
+          ? [...filtered].sort((left, right) => left.id - right.id)
+          : [...filtered].sort((left, right) => right.id - left.id);
+        return options.limit ? ordered.slice(0, options.limit) : ordered;
+      },
+      forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+        deliveries.push(options.messages);
+        return options.messages.map((id) => ({ id: id + 100_000 }));
+      },
+    };
+    vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+    const account = accountRepository.create({ label: `sparse-${jobOrder}`, phoneNumber: `+100000009${jobOrder === "asc" ? "1" : "2"}` })!;
+    const created = jobRepository.create({
+      accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+      startMessageId: 1, endMessageId: 100_000, mode: "forward", jobOrder,
+      albumStrategy: "full_group", delaySeconds: 0,
+    })!;
+    const job = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
+    await processJob(job, "test-worker", () => undefined);
+
+    // Entire 100,000-ID sparse range with two albums completes in a single history read with zero extra album fetches.
+    expect(getMessageCalls).toHaveLength(1);
+    expect(deliveries).toEqual(jobOrder === "asc"
+      ? [[100, 101, 102], [50_000], [50_010, 50_011]]
+      : [[50_010, 50_011], [50_000], [100, 101, 102]]);
+    expect(jobRepository.getById(job.id)).toMatchObject({
+      status: "completed",
+      total_messages: 100_000,
+      processed_messages: 100_000,
+      succeeded_messages: 6,
+      skipped_messages: 100_000 - 6,
+      local_skips: 100_000 - 6,
+      failed_messages: 0,
+      next_message_id: null,
+    });
+    expect(transferRecordRepository.countForJob(job.id)).toBe(6);
+  });
+
+  it("handles albums crossing a 100-message history page boundary without dropping members", async () => {
+    // 100 messages on page 1 (ids 1..100), where ids 99..102 belong to one album straddling the page edge.
+    const messages = Array.from({ length: 105 }, (_, index) => {
+      const id = index + 1;
+      const groupedId = id >= 99 && id <= 102 ? "straddle" : undefined;
+      return Object.assign(Object.create(Api.Message.prototype), {
+        id,
+        groupedId,
+        message: id === 99 ? "straddle caption" : `msg ${id}`,
+      }) as Api.Message;
+    });
+    const getMessageCalls: Array<{ minId?: number; maxId?: number; limit?: number; reverse?: boolean }> = [];
+    const deliveries: number[][] = [];
+    const client = {
+      connect: async () => undefined,
+      disconnect: async () => undefined,
+      getMessages: async (_peer: string, options: { minId?: number; maxId?: number; limit?: number; reverse?: boolean }) => {
+        getMessageCalls.push(options);
+        const filtered = messages.filter((message) =>
+          (options.minId === undefined || message.id > options.minId)
+          && (options.maxId === undefined || message.id < options.maxId),
+        );
+        const ordered = options.reverse
+          ? [...filtered].sort((left, right) => left.id - right.id)
+          : [...filtered].sort((left, right) => right.id - left.id);
+        return options.limit ? ordered.slice(0, options.limit) : ordered;
+      },
+      forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+        deliveries.push(options.messages);
+        return options.messages.map((id) => ({ id: id + 1_000 }));
+      },
+    };
+    vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+    const account = accountRepository.create({ label: "page-edge-album", phoneNumber: "+1000000093" })!;
+    const created = jobRepository.create({
+      accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+      startMessageId: 1, endMessageId: 105, mode: "forward", jobOrder: "asc",
+      albumStrategy: "full_group", delaySeconds: 0,
+    })!;
+    const job = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
+    await processJob(job, "test-worker", () => undefined);
+
+    expect(deliveries).toContainEqual([99, 100, 101, 102]);
+    // 105 messages = 98 standalone + 1 four-member album + 3 standalone = 102 forward calls.
+    expect(deliveries).toHaveLength(102);
+    // 2 history pages + 1 boundary album fetch for the straddling group = 3 reads total.
+    expect(getMessageCalls).toHaveLength(3);
+    expect(jobRepository.getById(job.id)).toMatchObject({
+      status: "completed",
+      total_messages: 105,
+      processed_messages: 105,
+      succeeded_messages: 105,
+      skipped_messages: 0,
+      failed_messages: 0,
+    });
+  });
+
+  it("resumes after a sparse gap without double-counting missing IDs", async () => {
+    const messages = [
+      { id: 10, message: "first" },
+      { id: 500, message: "second" },
+      { id: 1_000, message: "third" },
+    ].map((message) => Object.assign(Object.create(Api.Message.prototype), message) as Api.Message);
+    let forwardCount = 0;
+    const deliveries: number[][] = [];
+    const account = accountRepository.create({ label: "sparse-resume", phoneNumber: "+1000000094" })!;
+    const created = jobRepository.create({
+      accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+      startMessageId: 1, endMessageId: 1_000, mode: "forward", jobOrder: "asc",
+      albumStrategy: "full_group", delaySeconds: 0,
+    })!;
+    const client = {
+      connect: async () => undefined,
+      disconnect: async () => undefined,
+      getMessages: async (_peer: string, options: { minId?: number; maxId?: number; limit?: number; reverse?: boolean }) => {
+        const filtered = messages.filter((message) =>
+          (options.minId === undefined || message.id > options.minId)
+          && (options.maxId === undefined || message.id < options.maxId),
+        );
+        const ordered = options.reverse
+          ? [...filtered].sort((left, right) => left.id - right.id)
+          : [...filtered].sort((left, right) => right.id - left.id);
+        return options.limit ? ordered.slice(0, options.limit) : ordered;
+      },
+      forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+        forwardCount += 1;
+        if (forwardCount === 2) {
+          throw { errorCode: 420, seconds: 10, message: "FLOOD_WAIT_10" };
+        }
+        deliveries.push(options.messages);
+        return options.messages.map((id) => ({ id: id + 5_000 }));
+      },
+    };
+    vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+
+    const firstRun = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
+    await processJob(firstRun, "test-worker", () => undefined);
+    const pausedAfterFlood = jobRepository.getById(created.id)!;
+    expect(pausedAfterFlood).toMatchObject({
+      status: "pending",
+      next_message_id: 500,
+      succeeded_messages: 1,
+      skipped_messages: 498,
+    });
+
+    vi.useFakeTimers();
+    try {
+      const resumed = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
+      const resumePromise = processJob(resumed, "test-worker", () => undefined);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await resumePromise;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(deliveries).toEqual([[10], [500], [1_000]]);
+    expect(jobRepository.getById(created.id)).toMatchObject({
+      status: "completed",
+      total_messages: 1_000,
+      processed_messages: 1_000,
+      succeeded_messages: 3,
+      skipped_messages: 997,
+      failed_messages: 0,
+    });
+  });
+
+  it("applies delaySeconds to sends without throttling reads by the full send delay", async () => {
+    vi.useFakeTimers();
+    try {
+      const messages = [
+        { id: 10, message: "first" },
+        { id: 11, message: "second" },
+      ].map((message) => Object.assign(Object.create(Api.Message.prototype), message) as Api.Message);
+      const timestamps: Array<{ kind: string; at: number }> = [];
+      let readCalls = 0;
+      const client = {
+        connect: async () => undefined,
+        disconnect: async () => undefined,
+        getMessages: async () => {
+          readCalls += 1;
+          timestamps.push({ kind: "read", at: Date.now() });
+          return readCalls === 1 ? [messages[0]] : [messages[1]];
+        },
+        forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+          timestamps.push({ kind: "forward", at: Date.now() });
+          return options.messages.map((id) => ({ id: id + 100 }));
+        },
+      };
+      vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+      const account = accountRepository.create({ label: "send-vs-read-delay", phoneNumber: "+1000000095" })!;
+      const created = jobRepository.create({
+        accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+        startMessageId: 10, endMessageId: 11, mode: "forward", jobOrder: "asc",
+        albumStrategy: "full_group", delaySeconds: 10,
+      })!;
+      const job = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
+      const runPromise = processJob(job, "test-worker", () => undefined);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await runPromise;
+
+      expect(timestamps.map((entry) => entry.kind)).toEqual(["read", "forward"]);
+      // First forward starts immediately after the read (0ms gap), not after a 10s read-induced delay.
+      expect(timestamps[1].at - timestamps[0].at).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("spaces consecutive forwards by delaySeconds while spacing consecutive reads by TELEGRAM_READ_INTERVAL_MS", async () => {
+    vi.useFakeTimers();
+    try {
+      const page1 = Array.from({ length: 100 }, (_, index) =>
+        Object.assign(Object.create(Api.Message.prototype), { id: index + 1, message: "" }) as Api.Message,
+      );
+      const page2 = [
+        Object.assign(Object.create(Api.Message.prototype), { id: 101, message: "keep 1" }) as Api.Message,
+        Object.assign(Object.create(Api.Message.prototype), { id: 102, message: "keep 2" }) as Api.Message,
+      ];
+      const readTimes: number[] = [];
+      const forwardTimes: number[] = [];
+      let pageCalls = 0;
+      const client = {
+        connect: async () => undefined,
+        disconnect: async () => undefined,
+        getMessages: async () => {
+          pageCalls += 1;
+          readTimes.push(Date.now());
+          return pageCalls === 1 ? page1 : page2;
+        },
+        forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+          forwardTimes.push(Date.now());
+          return options.messages.map((id) => ({ id: id + 1_000 }));
+        },
+      };
+      vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+      const account = accountRepository.create({ label: "read-vs-send-pace", phoneNumber: "+1000000096" })!;
+      const created = jobRepository.create({
+        accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+        startMessageId: 1, endMessageId: 102, mode: "forward", jobOrder: "asc",
+        albumStrategy: "full_group", delaySeconds: 10, keywordWhitelist: ["keep"],
+      })!;
+      const job = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
+      const runPromise = processJob(job, "test-worker", () => undefined);
+      await vi.advanceTimersByTimeAsync(15_000);
+      await runPromise;
+
+      expect(readTimes).toHaveLength(2);
+      expect(readTimes[1] - readTimes[0]).toBe(TELEGRAM_READ_INTERVAL_MS);
+      expect(forwardTimes).toHaveLength(2);
+      expect(forwardTimes[0] - readTimes[1]).toBe(0);
+      expect(forwardTimes[1] - forwardTimes[0]).toBe(10_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("preserves already-copied album progress when FloodWait interrupts mid-album and recovers pacing after a success streak", async () => {
+    const messages = [10, 11, 12, 13, 14].map((id) =>
+      Object.assign(Object.create(Api.Message.prototype), {
+        id,
+        groupedId: id <= 12 ? "album-fw" : undefined,
+        message: `msg-${id}`,
+      }) as Api.Message,
+    );
+    const copied: string[] = [];
+    let sendCalls = 0;
+    const client = {
+      connect: async () => undefined,
+      disconnect: async () => undefined,
+      getMessages: async () => messages,
+      sendMessage: async (_peer: string, options: { message: string }) => {
+        sendCalls += 1;
+        if (sendCalls === 2) {
+          throw new FloodWaitError({ capture: 20 });
+        }
+        copied.push(options.message);
+        return { id: 300 + copied.length };
+      },
+    };
+    vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+    const account = accountRepository.create({ label: "copy-flood-resume", phoneNumber: "+1000000097" })!;
+    const created = jobRepository.create({
+      accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+      startMessageId: 10, endMessageId: 14, mode: "copy", jobOrder: "asc",
+      albumStrategy: "full_group", delaySeconds: 0,
+    })!;
+
+    const firstRun = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
+    await processJob(firstRun, "test-worker", () => undefined);
+    // First member (10) succeeded before FloodWait hit member 11.
+    expect(jobRepository.getById(created.id)).toMatchObject({
+      status: "pending",
+      succeeded_messages: 1,
+      processed_messages: 1,
+      next_message_id: 10,
+      flood_wait_events: 1,
+    });
+    const backedOffInterval = accountRepository.getById(account.id)!.adaptive_interval_ms;
+    expect(backedOffInterval).toBeGreaterThan(0);
+
+    // Clear cooldown and adaptive interval pacing delay via fake timers on resume.
+    vi.useFakeTimers();
+    try {
+      const resumed = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
+      const resumePromise = processJob(resumed, "test-worker", () => undefined);
+      await vi.advanceTimersByTimeAsync(20_000);
+      await resumePromise;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Resuming skips already-sent member 10 and sends 11, 12, 13, 14 without duplicating counts.
+    expect(copied).toEqual(["msg-10", "msg-11", "msg-12", "msg-13", "msg-14"]);
+    expect(jobRepository.getById(created.id)).toMatchObject({
+      status: "completed",
+      total_messages: 5,
+      processed_messages: 5,
+      succeeded_messages: 5,
+      failed_messages: 0,
+      skipped_messages: 0,
+    });
+    // 4 consecutive successful sends (>= ADAPTIVE_RECOVERY_SUCCESS_STREAK) decayed adaptive pacing below the backed-off value.
+    expect(ADAPTIVE_RECOVERY_SUCCESS_STREAK).toBeLessThanOrEqual(4);
+    expect(accountRepository.getById(account.id)!.adaptive_interval_ms).toBeLessThan(backedOffInterval);
+  });
+});
+
+describe("resolveTelegramAttemptIntervalMs", () => {
+  it("uses a lighter pacing floor for reads while preserving configured send delay and bounded read backoff", () => {
+    expect(resolveTelegramAttemptIntervalMs("read", 5_000, 0)).toBe(TELEGRAM_READ_INTERVAL_MS);
+    expect(resolveTelegramAttemptIntervalMs("read", 100, 0)).toBe(100);
+    expect(resolveTelegramAttemptIntervalMs("read", 0, 0)).toBe(0);
+    expect(resolveTelegramAttemptIntervalMs("read", 5_000, 4_000)).toBe(4_000);
+    expect(resolveTelegramAttemptIntervalMs("read", 5_000, 120_000)).toBe(ADAPTIVE_READ_BACKOFF_MAX_MS);
+    expect(resolveTelegramAttemptIntervalMs("forward", 5_000, 0)).toBe(5_000);
+    expect(resolveTelegramAttemptIntervalMs("send", 5_000, 8_000)).toBe(8_000);
+  });
 });
 
 describe("filterCopyMessagesPendingTransfer", () => {
@@ -718,6 +1087,16 @@ describe("partitionCaptionedAlbumMessages", () => {
 });
 
 describe("getTelegramFloodWaitSeconds", () => {
+  it("detects real GramJS FloodWaitError and SlowModeWaitError instances (using .code = 420)", () => {
+    const floodErr = new FloodWaitError({ capture: 42 });
+    const slowErr = new SlowModeWaitError({ capture: 15 });
+
+    expect(getTelegramFloodWaitInfo(floodErr)).toEqual({ seconds: 42, kind: "flood_wait" });
+    expect(getTelegramFloodWaitInfo(slowErr)).toEqual({ seconds: 15, kind: "slow_mode" });
+    expect(getTelegramFloodWaitSeconds(floodErr)).toBe(42);
+    expect(getTelegramFloodWaitSeconds(slowErr)).toBe(15);
+  });
+
   it("returns seconds from error object with errorCode 420 and seconds", () => {
     const err = {
       errorCode: 420,
@@ -727,14 +1106,15 @@ describe("getTelegramFloodWaitSeconds", () => {
     expect(getTelegramFloodWaitSeconds(err)).toBe(120);
   });
 
-  it("returns seconds from error message containing FLOOD_WAIT_ pattern", () => {
-    const err = new Error("RPCError: FLOOD_WAIT_300: A wait of 300 seconds is required");
-    expect(getTelegramFloodWaitSeconds(err)).toBe(300);
+  it("returns seconds from error message containing FLOOD_WAIT_, FLOOD_PREMIUM_WAIT_, or SLOWMODE_WAIT_ patterns", () => {
+    expect(getTelegramFloodWaitSeconds(new Error("RPCError: FLOOD_WAIT_300: A wait of 300 seconds is required"))).toBe(300);
+    expect(getTelegramFloodWaitSeconds(new Error("FLOOD_PREMIUM_WAIT_25"))).toBe(25);
+    expect(getTelegramFloodWaitInfo(new Error("SLOWMODE_WAIT_60"))).toEqual({ seconds: 60, kind: "slow_mode" });
   });
 
-  it("returns seconds from error message containing ForwardMessages and wait pattern", () => {
-    const err = new Error("A wait of 45 seconds is required (caused by ForwardMessagesRequest)");
-    expect(getTelegramFloodWaitSeconds(err)).toBe(45);
+  it("returns seconds from error message containing GramJS wait wording for any RPC", () => {
+    expect(getTelegramFloodWaitSeconds(new Error("A wait of 45 seconds is required (caused by ForwardMessagesRequest)"))).toBe(45);
+    expect(getTelegramFloodWaitSeconds(new Error("A wait of 18 seconds is required (caused by messages.GetHistory)"))).toBe(18);
   });
 
   it("returns null for non-flood errors", () => {
@@ -745,5 +1125,14 @@ describe("getTelegramFloodWaitSeconds", () => {
   it("returns null for null or undefined", () => {
     expect(getTelegramFloodWaitSeconds(null)).toBeNull();
     expect(getTelegramFloodWaitSeconds(undefined)).toBeNull();
+  });
+
+  it("adds cooldown buffer and computes monotonic backoff and full recovery", () => {
+    expect(computeFloodWaitCooldownMs(30)).toBe((30 + FLOOD_WAIT_COOLDOWN_BUFFER_SECONDS) * 1_000);
+    expect(computeNextAdaptiveIntervalMs({ currentAdaptiveMs: 0, configuredIntervalMs: 0, waitSeconds: 10 })).toBe(2_000);
+    expect(computeNextAdaptiveIntervalMs({ currentAdaptiveMs: 0, configuredIntervalMs: 1_000, waitSeconds: 120 })).toBe(12_000);
+    expect(computeNextAdaptiveIntervalMs({ currentAdaptiveMs: 2_000, configuredIntervalMs: 2_000, waitSeconds: 30, kind: "slow_mode" })).toBe(30_000);
+    expect(computeRecoveredAdaptiveIntervalMs({ currentAdaptiveMs: 1_500, configuredIntervalMs: 2_000 })).toBe(0);
+    expect(computeRecoveredAdaptiveIntervalMs({ currentAdaptiveMs: 2_000, configuredIntervalMs: 0 })).toBe(1_500);
   });
 });

@@ -195,7 +195,7 @@ describe("account-scoped Telegram flood waits", () => {
     expect(jobRepository.getById(secondCoolingJob.id)?.status).toBe("pending");
     expect(accountRepository.getById(coolingAccount.id)).toMatchObject({
       flood_wait_until: expect.any(String),
-      adaptive_interval_ms: 4_000,
+      adaptive_interval_ms: 6_000,
     });
     expect(jobEventRepository.listLatestForJob(coolingJob.id, 10)).toEqual([
       expect.objectContaining({
@@ -204,7 +204,7 @@ describe("account-scoped Telegram flood waits", () => {
         status: "warn",
         details: "FLOOD_WAIT_60",
         wait_seconds: 60,
-        adaptive_interval_ms: 4_000,
+        adaptive_interval_ms: 6_000,
       }),
     ]);
     expect(
@@ -223,7 +223,7 @@ describe("account-scoped Telegram flood waits", () => {
     expect(jobRepository.claimNext("worker_after_wait")?.account_id).toBe(coolingAccount.id);
   });
 
-  it("backs off repeatedly and recovers toward the configured floor after successful RPCs", () => {
+  it("backs off repeatedly and recovers gradually toward zero after successful RPCs", () => {
     // Given
     const { account, job } = createReadyAccountAndJob("adaptive", "+10000000017");
     jobRepository.setStatus(job.id, "running", { worker_id: "adaptive_worker" });
@@ -234,6 +234,7 @@ describe("account-scoped Telegram flood waits", () => {
       waitSeconds: 30,
       errorMessage: "FLOOD_WAIT_30",
     });
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(4_000);
     jobRepository.setStatus(job.id, "running", { worker_id: "adaptive_worker" });
 
     // When
@@ -244,10 +245,71 @@ describe("account-scoped Telegram flood waits", () => {
       waitSeconds: 60,
       errorMessage: "FLOOD_WAIT_60",
     });
-    accountRepository.recordTelegramSuccess(account.id, 2_000);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(8_000);
 
-    // Then
+    accountRepository.recordTelegramSuccess(account.id, 2_000);
     expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(6_000);
+
+    accountRepository.recordTelegramSuccess(account.id, 2_000);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(4_500);
+
+    // Keeps decaying cleanly back to 0 once it drops to or below the configured floor.
+    accountRepository.recordTelegramSuccess(account.id, 2_000);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(3_375);
+    accountRepository.recordTelegramSuccess(account.id, 2_000);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(2_375);
+    accountRepository.recordTelegramSuccess(account.id, 2_000);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(0);
+  });
+
+  it("activates adaptive backoff and recovers cleanly even when delaySeconds is 0", () => {
+    const account = accountRepository.create({ label: "zero-delay", phoneNumber: "+10000000025" })!;
+    const job = jobRepository.create({
+      accountId: account.id,
+      sourceChannelRef: "source",
+      targetChannelRef: "target",
+      startMessageId: 1,
+      endMessageId: 10,
+      jobOrder: "asc",
+      mode: "forward",
+      albumStrategy: "full_group",
+      delaySeconds: 0,
+    })!;
+    jobRepository.setStatus(job.id, "running", { worker_id: "zero_worker" });
+
+    jobRepository.deferForFloodWait({
+      jobId: job.id,
+      accountId: account.id,
+      workerId: "zero_worker",
+      waitSeconds: 10,
+      errorMessage: "FLOOD_WAIT_10",
+    });
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(2_000);
+
+    accountRepository.recordTelegramSuccess(account.id, 0);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(1_500);
+    accountRepository.recordTelegramSuccess(account.id, 0);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(1_000);
+    accountRepository.recordTelegramSuccess(account.id, 0);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(500);
+    accountRepository.recordTelegramSuccess(account.id, 0);
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(0);
+  });
+
+  it("respects slow-mode wait window as minimum adaptive interval", () => {
+    const { account, job } = createReadyAccountAndJob("slow-mode", "+10000000026");
+    jobRepository.setStatus(job.id, "running", { worker_id: "slow_worker" });
+
+    jobRepository.deferForFloodWait({
+      jobId: job.id,
+      accountId: account.id,
+      workerId: "slow_worker",
+      waitSeconds: 30,
+      kind: "slow_mode",
+      errorMessage: "SLOWMODE_WAIT_30",
+    });
+
+    expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(30_000);
   });
 
   it("does not defer a job after its worker loses ownership", () => {
