@@ -770,6 +770,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
   const configuredIntervalMs = job.delay_seconds * 1_000;
   let successfulSendStreak = 0;
   let recoveryWindowStartedAt: number | null = null;
+  let floodDuringSend = false;
   const telegramAttempt: TelegramAttempt = async (kind, attempt, sourceMessageIds = [], phase = kind) => {
     const account = accountRepository.getById(job.account_id);
     const minimumIntervalMs = resolveTelegramAttemptIntervalMs(
@@ -815,7 +816,8 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
       }
       return result;
     } catch (error) {
-      if (getTelegramFloodWaitInfo(error) !== null) {
+      if (kind !== "read") {
+        floodDuringSend = getTelegramFloodWaitInfo(error) !== null;
         successfulSendStreak = 0;
         recoveryWindowStartedAt = null;
       }
@@ -1168,6 +1170,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             workerId,
             waitSeconds: floodWait.seconds,
             kind: floodWait.kind,
+            duringSend: floodDuringSend,
             errorMessage,
           });
           return true;
@@ -1548,6 +1551,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
     if (floodWait !== null) {
       jobRepository.deferForFloodWait({
         jobId: job.id, accountId: job.account_id, workerId,
+        duringSend: floodDuringSend,
         waitSeconds: floodWait.seconds, kind: floodWait.kind, errorMessage: safeErrorMessage(error),
       });
       return;

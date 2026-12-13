@@ -22,6 +22,8 @@ import {
   computeFloodWaitCooldownMs,
   computeNextAdaptiveIntervalMs,
   computeRecoveredAdaptiveIntervalMs,
+  LONG_FLOOD_PACING_HOLD_MS,
+  LONG_FLOOD_WAIT_SECONDS,
   type FloodWaitKind,
 } from "@/lib/telegram/flood-wait";
 
@@ -83,7 +85,8 @@ export const accountRepository = {
   },
   recordTelegramSuccess(id: string, configuredIntervalMs: number) {
     const account = this.getById(id);
-    if (!account) {
+    const now = nowIso();
+    if (!account || (account.pacing_hold_until && account.pacing_hold_until > now)) {
       return;
     }
     const nextAdaptiveIntervalMs = computeRecoveredAdaptiveIntervalMs({
@@ -93,11 +96,11 @@ export const accountRepository = {
     if (nextAdaptiveIntervalMs === account.adaptive_interval_ms && account.flood_wait_until === null) {
       return;
     }
-    const now = nowIso();
     const expiredFloodWait = account.flood_wait_until !== null && account.flood_wait_until <= now;
     getDb().prepare(
       `UPDATE telegram_accounts
        SET adaptive_interval_ms = ?,
+           pacing_hold_until = NULL,
            flood_wait_until = CASE WHEN ? THEN NULL ELSE flood_wait_until END,
            updated_at = ?
        WHERE id = ?`,
@@ -479,6 +482,7 @@ export const jobRepository = {
     waitSeconds: number;
     errorMessage: string;
     kind?: FloodWaitKind;
+    duringSend?: boolean;
   }) {
     const now = new Date();
     const updatedAt = now.toISOString();
@@ -510,16 +514,22 @@ export const jobRepository = {
         waitSeconds: input.waitSeconds,
         kind: input.kind,
       });
+      // The scheduler may resume immediately after cooldown. Only acceleration is held.
+      const holdPacing = input.duringSend && input.kind !== "slow_mode" && input.waitSeconds >= LONG_FLOOD_WAIT_SECONDS;
+      const pacingHoldUntil = holdPacing
+        ? new Date(now.getTime() + cooldownMs + LONG_FLOOD_PACING_HOLD_MS).toISOString()
+        : account.pacing_hold_until;
       getDb().prepare(
         `UPDATE telegram_accounts
          SET flood_wait_until = CASE
                WHEN flood_wait_until IS NULL OR flood_wait_until < ? THEN ?
                ELSE flood_wait_until
              END,
+             pacing_hold_until = ?,
              adaptive_interval_ms = ?,
              updated_at = ?
          WHERE id = ?`,
-      ).run(floodWaitUntil, floodWaitUntil, adaptiveIntervalMs, updatedAt, input.accountId);
+      ).run(floodWaitUntil, floodWaitUntil, pacingHoldUntil, adaptiveIntervalMs, updatedAt, input.accountId);
       getDb().prepare(
         `INSERT INTO job_events (
           id, job_id, event_type, status, details, wait_seconds, adaptive_interval_ms, created_at
@@ -535,7 +545,7 @@ export const jobRepository = {
       systemLog("warn", "job_flood_wait", {
         jobId: input.jobId, accountId: input.accountId, workerId: input.workerId,
         kind: input.kind ?? "flood_wait",
-        waitSeconds: input.waitSeconds, cooldownMs, adaptiveIntervalMs, floodWaitUntil,
+        waitSeconds: input.waitSeconds, cooldownMs, adaptiveIntervalMs, floodWaitUntil, pacingHoldUntil,
       });
       return true;
     })();

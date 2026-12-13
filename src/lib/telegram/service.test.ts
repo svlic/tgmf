@@ -224,7 +224,7 @@ describe("processJob album policy", () => {
   it("schedules FloodWait encountered during search before processing messages", async () => {
     const client = {
       connect: async () => undefined, disconnect: async () => undefined,
-      getMessages: async () => { throw { errorCode: 420, seconds: 17, message: "FLOOD_WAIT_17" }; },
+      getMessages: async () => { throw new FloodWaitError({ capture: 600 }); },
     };
     vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
     const account = accountRepository.create({ label: "search-wait", phoneNumber: "+10000000073" })!;
@@ -239,6 +239,7 @@ describe("processJob album policy", () => {
       status: "pending", flood_wait_events: 1, processed_messages: 0, send_attempts: 0,
     });
     expect(Date.parse(accountRepository.getById(account.id)!.flood_wait_until!)).toBeGreaterThan(Date.now());
+    expect(accountRepository.getById(account.id)?.pacing_hold_until).toBeNull();
   });
 
   it("allows a pacing wait longer than the network deadline", async () => {
@@ -751,7 +752,7 @@ describe("processJob album policy", () => {
       forwardMessages: async (_peer: string, options: { messages: number[] }) => {
         forwardCount += 1;
         if (forwardCount === 2) {
-          throw { errorCode: 420, seconds: 10, message: "FLOOD_WAIT_10" };
+          throw new FloodWaitError({ capture: 2593 });
         }
         deliveries.push(options.messages);
         return options.messages.map((id) => ({ id: id + 5_000 }));
@@ -769,11 +770,16 @@ describe("processJob album policy", () => {
       skipped_messages: 498,
     });
 
+    const cooling = accountRepository.getById(account.id)!;
+    expect(Date.parse(cooling.pacing_hold_until!) - Date.parse(cooling.flood_wait_until!)).toBe(1_800_000);
     vi.useFakeTimers();
     try {
+      vi.setSystemTime(new Date(cooling.flood_wait_until!));
       const resumed = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
       const resumePromise = processJob(resumed, "test-worker", () => undefined);
-      await vi.advanceTimersByTimeAsync(10_000);
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(deliveries).toEqual([[10], [500]]);
+      await vi.advanceTimersByTimeAsync(1);
       await resumePromise;
     } finally {
       vi.useRealTimers();

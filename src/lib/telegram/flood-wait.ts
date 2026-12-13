@@ -3,6 +3,8 @@ const FLOOD_WAIT_SECONDS_PATTERN =
   /(?:FLOOD_WAIT_|FLOOD_PREMIUM_WAIT_|FLOOD_TEST_PHONE_WAIT_|SLOWMODE_WAIT_|A wait of )(\d+)/;
 
 export const FLOOD_WAIT_COOLDOWN_BUFFER_SECONDS = 2;
+export const LONG_FLOOD_WAIT_SECONDS = 600;
+export const LONG_FLOOD_PACING_HOLD_MS = 30 * 60_000;
 export const ADAPTIVE_BACKOFF_MIN_BASE_MS = 1_500;
 export const ADAPTIVE_FLOOD_BACKOFF_MAX_MS = 30_000;
 export const ADAPTIVE_SLOW_MODE_MAX_MS = 300_000;
@@ -109,7 +111,7 @@ export function computeFloodWaitCooldownMs(waitSeconds: number): number {
 }
 
 function getFloodWaitSeverityFloorMs(waitSeconds: number): number {
-  if (waitSeconds >= 600) {
+  if (waitSeconds >= LONG_FLOOD_WAIT_SECONDS) {
     return 10_000;
   }
   if (waitSeconds >= 120) {

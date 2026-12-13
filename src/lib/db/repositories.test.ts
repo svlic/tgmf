@@ -223,6 +223,38 @@ describe("account-scoped Telegram flood waits", () => {
     expect(jobRepository.claimNext("worker_after_wait")?.account_id).toBe(coolingAccount.id);
   });
 
+  it("resumes after 2593s plus buffer but holds pacing across jobs and escalates a repeat", () => {
+    vi.useFakeTimers();
+    try {
+      const { account, job } = createReadyAccountAndJob("long-wait", "+10000000019");
+      jobRepository.setStatus(job.id, "running", { worker_id: "worker" });
+      const defer = (jobId: string) => jobRepository.deferForFloodWait({
+        jobId, accountId: account.id, workerId: "worker", waitSeconds: 2593,
+        duringSend: true,
+        errorMessage: "A wait of 2593 seconds is required (caused by messages.ForwardMessages)",
+      });
+      defer(job.id);
+      vi.advanceTimersByTime(2_594_999);
+      expect(jobRepository.claimNext("worker")).toBeNull();
+      vi.advanceTimersByTime(1);
+      expect(jobRepository.claimNext("worker")?.id).toBe(job.id);
+      jobRepository.setStatus(job.id, "completed");
+      const next = createJob(account.id)!;
+      jobRepository.requestStart(next.id);
+      expect(jobRepository.claimNext("worker")?.id).toBe(next.id);
+      vi.advanceTimersByTime(1_799_999);
+      accountRepository.recordTelegramSuccess(account.id, 2_000);
+      expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(10_000);
+      defer(next.id);
+      expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(15_000);
+      vi.advanceTimersByTime(2_595_000 + 1_800_000);
+      accountRepository.recordTelegramSuccess(account.id, 2_000);
+      expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(12_000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("backs off smoothly without exploding on huge waits and recovers gradually toward zero", () => {
     // Given
     const { account, job } = createReadyAccountAndJob("adaptive", "+10000000017");
