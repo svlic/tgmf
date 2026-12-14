@@ -1,6 +1,3 @@
-import { StringSession } from "telegram/sessions";
-import { TelegramClient } from "telegram";
-import { LogLevel } from "telegram/extensions/Logger";
 import { accountRepository } from "@/lib/db/repositories";
 import { systemErrorFields, systemLog } from "@/lib/logger";
 
@@ -9,6 +6,12 @@ export async function createTelegramClient(accountId: string, sessionOverride?: 
   if (!account) {
     throw new Error("Account not found");
   }
+
+  const [{ TelegramClient }, { StringSession }, { LogLevel }] = await Promise.all([
+    import("telegram"),
+    import("telegram/sessions"),
+    import("telegram/extensions/Logger"),
+  ]);
 
   const { apiId, apiHash } = accountRepository.getResolvedApiCredentials(accountId);
   const sessionString = sessionOverride ?? accountRepository.getSessionString(accountId) ?? "";

@@ -1,0 +1,21 @@
+import { randomUUID } from "node:crypto";
+
+export function nowIso() {
+  return new Date().toISOString();
+}
+
+export function safeErrorMessage(error: unknown) {
+  if (error instanceof Error) {
+    return error.message;
+  }
+
+  return "Unknown error";
+}
+
+export function generateId(prefix: string) {
+  return `${prefix}_${randomUUID()}`;
+}
+
+export function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}

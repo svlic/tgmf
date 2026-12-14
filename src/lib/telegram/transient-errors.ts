@@ -1,7 +1,7 @@
 import { readErrorNumber, readErrorString } from "@/lib/telegram/error-fields";
 import { JobExecutionError } from "@/lib/telegram/job-execution";
 import { getTelegramFloodWaitInfo } from "@/lib/telegram/flood-wait";
-import { safeErrorMessage } from "@/lib/utils";
+import { safeErrorMessage } from "@/lib/runtime-utils";
 
 /**
  * Maximum consecutive transient job-level failures before failing the job permanently.

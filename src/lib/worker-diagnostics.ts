@@ -83,7 +83,15 @@ export function startWorkerDiagnostics(workerId: string) {
       lastReport = now;
       maxEventLoopLagMs = 0;
     }, 5_000);
-  `, { eval: true, workerData: { workerId } });
+  `, {
+    eval: true,
+    workerData: { workerId },
+    resourceLimits: {
+      maxOldGenerationSizeMb: 16,
+      maxYoungGenerationSizeMb: 4,
+      codeRangeSizeMb: 4,
+    },
+  });
   observer = thread;
   thread.unref();
   thread.on("error", () => {

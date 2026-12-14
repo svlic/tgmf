@@ -16,7 +16,7 @@ import type {
   WorkerHeartbeatRow,
   JobStatus,
 } from "@/lib/types";
-import { generateId, nowIso } from "@/lib/utils";
+import { generateId, nowIso } from "@/lib/runtime-utils";
 import { systemErrorFields, systemLog } from "@/lib/logger";
 import {
   computeFloodWaitCooldownMs,

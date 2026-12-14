@@ -14,7 +14,7 @@ function resolveDatabasePath() {
 
   return isAbsolute(DATABASE_URL)
     ? DATABASE_URL
-    : resolve(process.cwd(), DATABASE_URL);
+    : resolve(/*turbopackIgnore: true*/ process.cwd(), DATABASE_URL);
 }
 
 let database: Database.Database | null = null;
@@ -83,6 +83,9 @@ export function getDb() {
     database = new Database(databasePath);
     database.pragma("journal_mode = WAL");
     database.pragma("foreign_keys = ON");
+    database.pragma("cache_size = -1024");
+    database.pragma("temp_store = FILE");
+    database.pragma("mmap_size = 0");
 
     for (const statement of schemaStatements) {
       database.exec(statement);

@@ -4,6 +4,7 @@ node_modules
 .amp
 out
 build
+dist
 coverage
 data
 **/app-encryption.key

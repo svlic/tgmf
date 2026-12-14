@@ -16,13 +16,12 @@ RUN npm run build
 
 FROM base AS runner
 ENV NODE_ENV=production
-COPY --from=builder /app/.next ./.next
-COPY --from=builder /app/package.json ./package.json
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/worker ./worker
-COPY --from=builder /app/tsconfig.json ./tsconfig.json
-COPY --from=builder /app/tsconfig.worker.json ./tsconfig.worker.json
-COPY --from=builder /app/src ./src
+ENV PORT=3000
+ENV HOSTNAME=0.0.0.0
+COPY --from=builder /app/.next/standalone ./
+COPY --from=builder /app/.next/static ./.next/static
+COPY --from=builder /app/dist ./dist
+COPY --from=builder /app/scripts/start-web.mjs ./scripts/start-web.mjs
 RUN mkdir -p /app/data
 EXPOSE 3000
-CMD ["npm", "run", "start"]
+CMD ["node", "--optimize-for-size", "--max-old-space-size=128", "server.js"]

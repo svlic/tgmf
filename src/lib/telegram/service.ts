@@ -1,8 +1,7 @@
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Api } from "telegram/tl";
-import { CustomFile } from "telegram/client/uploads";
+import type { Api } from "telegram/tl";
 import { createTelegramClient } from "@/lib/telegram/client";
 import {
   accountRepository,
@@ -14,7 +13,7 @@ import {
 import { parseAllowedMediaTypeList } from "@/lib/media-types";
 import type { AllowedMediaType, DialogCacheRow, SyncJobRow } from "@/lib/types";
 import { systemErrorFields } from "@/lib/logger";
-import { nowIso, safeErrorMessage, sleep } from "@/lib/utils";
+import { nowIso, safeErrorMessage, sleep } from "@/lib/runtime-utils";
 import {
   filterMessagesByTextFilter,
   isMessageAllowedByTextFilter,
@@ -120,6 +119,31 @@ export function filterCopyMessagesPendingTransfer<T extends { id: number }>(
   });
 }
 
+async function disposeTelegramClient(
+  client: Pick<Awaited<ReturnType<typeof createTelegramClient>>["client"], "disconnect"> & {
+    destroy?: () => Promise<void>;
+  },
+) {
+  // GramJS disconnect() leaves the background _updateLoop alive until destroy() sets _destroyed = true.
+  if (typeof client.destroy === "function") {
+    await client.destroy();
+  } else {
+    await client.disconnect();
+  }
+}
+
+function getTlClassName(value: unknown): string | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  const direct = (value as { className?: unknown }).className;
+  if (typeof direct === "string") {
+    return direct;
+  }
+  const ctorClassName = (value.constructor as { className?: unknown } | undefined)?.className;
+  return typeof ctorClassName === "string" ? ctorClassName : null;
+}
+
 export async function testAccountConnectivity(accountId: string) {
   const { client } = await createTelegramClient(accountId);
   try {
@@ -133,7 +157,7 @@ export async function testAccountConnectivity(accountId: string) {
     accountRepository.setLoginState(accountId, "ready", null);
     return { authorized: true };
   } finally {
-    await client.disconnect();
+    await disposeTelegramClient(client);
   }
 }
 
@@ -154,7 +178,7 @@ export async function beginPhoneLogin(accountId: string, phoneNumberOverride?: s
     accountRepository.setLoginState(accountId, "awaiting_code", "Verification code requested");
     return { loginState: "awaiting_code" } satisfies StartLoginResult;
   } finally {
-    await client.disconnect();
+    await disposeTelegramClient(client);
   }
 }
 
@@ -164,7 +188,10 @@ export async function completePhoneCodeLogin(accountId: string, phoneCode: strin
     throw new Error("Login session expired. Please restart login.");
   }
 
-  const { client, session } = await createTelegramClient(accountId, loginState.sessionString);
+  const [{ Api }, { client, session }] = await Promise.all([
+    import("telegram/tl"),
+    createTelegramClient(accountId, loginState.sessionString),
+  ]);
 
   try {
     await client.connect();
@@ -187,7 +214,7 @@ export async function completePhoneCodeLogin(accountId: string, phoneCode: strin
 
     throw error;
   } finally {
-    await client.disconnect();
+    await disposeTelegramClient(client);
   }
 }
 
@@ -211,7 +238,7 @@ export async function completePasswordLogin(accountId: string, password: string)
     telegramLoginSessionRepository.delete(accountId);
     return { loginState: "ready" as const };
   } finally {
-    await client.disconnect();
+    await disposeTelegramClient(client);
   }
 }
 
@@ -271,7 +298,7 @@ export async function refreshDialogs(accountId: string) {
     accountRepository.setLoginState(accountId, "ready", null);
     return dialogRepository.listForAccount(accountId);
   } finally {
-    await client.disconnect();
+    await disposeTelegramClient(client);
   }
 }
 
@@ -283,12 +310,16 @@ function sortMessagesById(messages: MessageLike[]) {
   return messages.sort((left, right) => (left.id ?? 0) - (right.id ?? 0));
 }
 
-function getDocumentFromMessage(message: MessageLike) {
-  return message.media instanceof Api.MessageMediaDocument && message.media.document instanceof Api.Document ? message.media.document : null;
+function getDocumentFromMessage(message: MessageLike): Api.Document | null {
+  if (getTlClassName(message.media) !== "MessageMediaDocument") {
+    return null;
+  }
+  const document = (message.media as Api.MessageMediaDocument).document;
+  return getTlClassName(document) === "Document" ? (document as Api.Document) : null;
 }
 
 function isPhotoMessage(message: MessageLike) {
-  return message.media instanceof Api.MessageMediaPhoto;
+  return getTlClassName(message.media) === "MessageMediaPhoto";
 }
 
 const COPY_PROGRESS_REPORT_INTERVAL_MS = 2_000;
@@ -308,25 +339,25 @@ function getMessageMediaType(message: MessageLike): AllowedMediaType {
   }
 
   const attributes = document.attributes ?? [];
-  if (attributes.some((attribute) => attribute instanceof Api.DocumentAttributeSticker)) {
+  if (attributes.some((attribute) => getTlClassName(attribute) === "DocumentAttributeSticker")) {
     return "other";
   }
 
   const videoAttribute = attributes.find(
-    (attribute): attribute is Api.DocumentAttributeVideo => attribute instanceof Api.DocumentAttributeVideo,
+    (attribute): attribute is Api.DocumentAttributeVideo => getTlClassName(attribute) === "DocumentAttributeVideo",
   );
   if (videoAttribute) {
     return videoAttribute.roundMessage ? "other" : "video";
   }
 
   const audioAttribute = attributes.find(
-    (attribute): attribute is Api.DocumentAttributeAudio => attribute instanceof Api.DocumentAttributeAudio,
+    (attribute): attribute is Api.DocumentAttributeAudio => getTlClassName(attribute) === "DocumentAttributeAudio",
   );
   if (audioAttribute) {
     return audioAttribute.voice ? "voice" : "audio";
   }
 
-  if (attributes.some((attribute) => attribute instanceof Api.DocumentAttributeAnimated)) {
+  if (attributes.some((attribute) => getTlClassName(attribute) === "DocumentAttributeAnimated")) {
     return "other";
   }
 
@@ -361,7 +392,7 @@ function filterMessagesByAllowedMediaTypes(messages: MessageLike[], allowedMedia
 
 function getDocumentFilename(document: DocumentLike | null) {
   const filenameAttribute = document?.attributes?.find(
-    (attribute): attribute is Api.DocumentAttributeFilename => attribute instanceof Api.DocumentAttributeFilename,
+    (attribute): attribute is Api.DocumentAttributeFilename => getTlClassName(attribute) === "DocumentAttributeFilename",
   );
 
   return filenameAttribute?.fileName ?? null;
@@ -433,7 +464,7 @@ function buildCopiedMediaFilename(message: MessageLike) {
 
 function getVideoAttribute(message: MessageLike) {
   return getDocumentFromMessage(message)?.attributes?.find(
-    (attribute): attribute is Api.DocumentAttributeVideo => attribute instanceof Api.DocumentAttributeVideo,
+    (attribute): attribute is Api.DocumentAttributeVideo => getTlClassName(attribute) === "DocumentAttributeVideo",
   );
 }
 
@@ -474,7 +505,7 @@ function isMessageInJobRange(message: MessageLike, job: SyncJobRow) {
 }
 
 function isForwardableMessage(message: MessageLike): message is MessageLike & { id: number } {
-  return message instanceof Api.Message && typeof message.id === "number";
+  return getTlClassName(message) === "Message" && typeof message.id === "number";
 }
 
 const MESSAGE_HISTORY_PAGE_SIZE = 100;
@@ -709,10 +740,11 @@ async function copyMessage(
     onPhase?.({ phase: "sent_text", sourceMessageId });
     return result.id ?? null;
   }
-  if (!(message instanceof Api.Message)) {
+  if (getTlClassName(message) !== "Message") {
     throw new Error("Copy media requires a full Telegram message");
   }
 
+  const { CustomFile } = await import("telegram/client/uploads");
   const tempDirectory = await mkdtemp(path.join(tmpdir(), `tgmf-${job.id}-${sourceMessageId}-`));
   const mediaFilename = buildCopiedMediaFilename(message);
   const tempFilePath = path.join(tempDirectory, mediaFilename);
@@ -722,7 +754,7 @@ async function copyMessage(
     const reportDownloadProgress = createCopyProgressReporter(onPhase, sourceMessageId);
     onPhase?.({ phase: "download_start", sourceMessageId });
     const downloaded = await telegramAttempt("read", () =>
-      client.downloadMedia(message, {
+      client.downloadMedia(message as Api.Message, {
         outputFile: tempFilePath,
         progressCallback: (downloadedBytes, totalBytes) => {
           reportDownloadProgress({
@@ -1332,6 +1364,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         execution.sourceMessageId = messageId;
 
         if (terminalSourceIds.has(messageId)) {
+          messageCache.delete(messageId);
           try {
             assertActiveThrottled();
           } catch (error) {
@@ -1355,6 +1388,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
 
         await prefetchSearchMessages(index);
         const sourceMessage = messageCache.get(messageId) ?? null;
+        messageCache.delete(messageId);
         if (!sourceMessage?.id) {
           transferRecordRepository.upsert({
             jobId: job.id,
@@ -1378,13 +1412,16 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
           async (message) => {
             const albumMessages = await fetchAlbumMessages(client, job, message, telegramAttempt);
             albumMessages.forEach((member) => {
-              if (typeof member.id === "number") {
+              if (typeof member.id === "number" && member.id !== messageId) {
                 messageCache.set(member.id, member);
               }
             });
             return albumMessages;
           },
         );
+        if (groupedMessagesCache.size > SEARCH_PREFETCH_WINDOW) {
+          groupedMessagesCache.clear();
+        }
         if (deferred) {
           return;
         }
@@ -1651,7 +1688,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
     throw error;
   } finally {
     try {
-      await execution.run("disconnect", () => client.disconnect(), { timeoutMs: 10_000, checkControl: false });
+      await execution.run("disconnect", () => disposeTelegramClient(client), { timeoutMs: 10_000, checkControl: false });
     } catch (disconnectError) {
       // Continuing would risk a second execution while the old Telegram connection is still alive.
       // Defer if the job is still running (e.g. cleanup failed right after completion/error) before exiting Worker.

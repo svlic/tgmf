@@ -1280,6 +1280,30 @@ describe("processJob album policy", () => {
       vi.useRealTimers();
     }
   });
+
+  it("destroys TelegramClient on job completion so GramJS background update loops do not leak", async () => {
+    const destroy = vi.fn(async () => undefined);
+    const disconnect = vi.fn(async () => undefined);
+    const msg = Object.assign(Object.create(Api.Message.prototype), { id: 10, message: "hello" }) as Api.Message;
+    const client = {
+      connect: async () => undefined,
+      disconnect,
+      destroy,
+      getMessages: async () => [msg],
+      forwardMessages: async () => [{ id: 101 }],
+    };
+    vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+    const account = accountRepository.create({ label: "destroy-check", phoneNumber: "+10000000099" })!;
+    const created = jobRepository.create({
+      accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+      startMessageId: 10, endMessageId: 10, mode: "forward", jobOrder: "asc",
+      albumStrategy: "full_group", delaySeconds: 0,
+    })!;
+    const job = jobRepository.setStatus(created.id, "running", { worker_id: "worker-destroy" })!;
+    await processJob(job, "worker-destroy", () => undefined);
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(disconnect).not.toHaveBeenCalled();
+  });
 });
 
 describe("resolveTelegramAttemptIntervalMs", () => {

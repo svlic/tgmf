@@ -3,7 +3,7 @@ import { WORKER_POLL_INTERVAL_MS } from "@/lib/constants";
 import { processJob, WorkerCleanupError } from "@/lib/telegram/service";
 import { JobExecutionError } from "@/lib/telegram/job-execution";
 import { systemErrorFields, systemLog } from "@/lib/logger";
-import { generateId, nowIso, safeErrorMessage, sleep } from "@/lib/utils";
+import { generateId, nowIso, safeErrorMessage, sleep } from "@/lib/runtime-utils";
 import { startWorkerDiagnostics, updateWorkerDiagnostics, withWorkerDiagnosticStage } from "@/lib/worker-diagnostics";
 
 const workerId = process.env.WORKER_ID?.trim() || generateId("worker");
