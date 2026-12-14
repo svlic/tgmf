@@ -1,3 +1,5 @@
+import { readErrorNumber, readErrorString } from "@/lib/telegram/error-fields";
+
 const TELEGRAM_FLOOD_WAIT_ERROR_CODE = 420;
 const FLOOD_WAIT_SECONDS_PATTERN =
   /(?:FLOOD_WAIT_|FLOOD_PREMIUM_WAIT_|FLOOD_TEST_PHONE_WAIT_|SLOWMODE_WAIT_|A wait of )(\d+)/;
@@ -23,22 +25,6 @@ export type FloodWaitInfo = {
   kind: FloodWaitKind;
 };
 
-function readNumericField(error: object, field: string): number | null {
-  if (!(field in error)) {
-    return null;
-  }
-  const value = (error as Record<string, unknown>)[field];
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function readStringField(error: object, field: string): string {
-  if (!(field in error)) {
-    return "";
-  }
-  const value = (error as Record<string, unknown>)[field];
-  return typeof value === "string" ? value : "";
-}
-
 function isFloodClassName(name: string): boolean {
   return name === "FloodWaitError"
     || name === "FloodTestPhoneWaitError"
@@ -55,10 +41,10 @@ export function getTelegramFloodWaitInfo(error: unknown): FloodWaitInfo | null {
     return null;
   }
 
-  const code = readNumericField(error, "code") ?? readNumericField(error, "errorCode");
-  const errorName = readStringField(error, "name") || error.constructor?.name || "";
-  const errorMessageField = readStringField(error, "errorMessage");
-  const message = error instanceof Error ? error.message : readStringField(error, "message");
+  const code = readErrorNumber(error, "code") ?? readErrorNumber(error, "errorCode");
+  const errorName = readErrorString(error, "name") || error.constructor?.name || "";
+  const errorMessageField = readErrorString(error, "errorMessage");
+  const message = error instanceof Error ? error.message : readErrorString(error, "message");
   const combinedText = `${errorMessageField} ${message}`;
 
   const isSlowMode = errorName === "SlowModeWaitError"
@@ -73,7 +59,7 @@ export function getTelegramFloodWaitInfo(error: unknown): FloodWaitInfo | null {
     return null;
   }
 
-  const secondsField = readNumericField(error, "seconds");
+  const secondsField = readErrorNumber(error, "seconds");
   if (secondsField !== null && secondsField > 0) {
     return {
       seconds: Math.ceil(secondsField),

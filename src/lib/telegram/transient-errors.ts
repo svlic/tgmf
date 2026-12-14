@@ -1,3 +1,4 @@
+import { readErrorNumber, readErrorString } from "@/lib/telegram/error-fields";
 import { JobExecutionError } from "@/lib/telegram/job-execution";
 import { getTelegramFloodWaitInfo } from "@/lib/telegram/flood-wait";
 import { safeErrorMessage } from "@/lib/utils";
@@ -62,22 +63,6 @@ const PERMANENT_MESSAGE_ERROR_PATTERN =
 
 const TRANSIENT_MESSAGE_PATTERN =
   /\b(TIMEOUT|TIMED OUT|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ENETUNREACH|EHOSTUNREACH|SOCKET|NOT CONNECTED|DISCONNECTED|CONNECTION CLOSED|CONNECTION LOST|NETWORK|INTERNAL|RPC_CALL_FAIL|RPC_MCGET_FAIL|WORKER_BUSY_TOO_LONG_RETRY|MSG_WAIT_FAILED|PERSISTENT_TIMESTAMP_OUTDATED|INTERDC_\d+_CALL_ERROR|INTERDC_\d+_CALL_RICH_ERROR|SERVICE_UNAVAILABLE|BAD_GATEWAY|GATEWAY_TIMEOUT|REQUEST WAS UNSUCCESSFUL|CONNECTION_NOT_INITED)\b/i;
-
-function readErrorNumber(error: object, field: string): number | null {
-  if (!(field in error)) {
-    return null;
-  }
-  const value = (error as Record<string, unknown>)[field];
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function readErrorString(error: object, field: string): string {
-  if (!(field in error)) {
-    return "";
-  }
-  const value = (error as Record<string, unknown>)[field];
-  return typeof value === "string" ? value : "";
-}
 
 function getCombinedErrorText(error: unknown): string {
   if (typeof error === "string") {
@@ -154,18 +139,11 @@ export function isTransientTelegramError(error: unknown): boolean {
     if (TRANSIENT_ERROR_CODE_SET.has(stringCode)) {
       return true;
     }
-
-    if (TRANSIENT_MESSAGE_PATTERN.test(combinedText)) {
-      return true;
-    }
+  } else if (typeof error !== "string") {
     return false;
   }
 
-  if (typeof error === "string") {
-    return TRANSIENT_MESSAGE_PATTERN.test(error);
-  }
-
-  return false;
+  return TRANSIENT_MESSAGE_PATTERN.test(combinedText);
 }
 
 /**

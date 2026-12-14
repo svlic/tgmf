@@ -19,6 +19,14 @@ const ACTIVE_JOB_STATUSES: readonly JobStatus[] = ["draft", "pending", "running"
 const QUEUED_JOB_STATUSES: readonly JobStatus[] = ["pending", "paused"];
 const REFRESHING_JOB_STATUSES: readonly JobStatus[] = ["pending", "running"];
 
+function countWhere<T>(items: readonly T[], matches: (item: T) => boolean) {
+  let count = 0;
+  for (const item of items) {
+    if (matches(item)) count += 1;
+  }
+  return count;
+}
+
 function toJobListItem(job: SyncJobRow, account: TelegramAccountRow | null): JobListItemSnapshot {
   return {
     id: job.id,
@@ -49,25 +57,21 @@ export function buildJobsOverviewSnapshot(): JobsOverviewSnapshot {
     : true;
 
   const activeJobs = jobs.filter((job) => ACTIVE_JOB_STATUSES.includes(job.status));
-  const completedJobs = jobs.filter((job) => job.status === "completed");
   const archivedJobs = jobs.filter((job) => !ACTIVE_JOB_STATUSES.includes(job.status));
-  const queuedJobs = jobs.filter((job) => QUEUED_JOB_STATUSES.includes(job.status));
-  const failedJobs = jobs.filter((job) => job.status === "failed");
-  const readyAccounts = accounts.filter((account) => account.login_state === "ready");
   const needsPolling = jobs.some((job) => REFRESHING_JOB_STATUSES.includes(job.status));
 
   return {
     stats: {
       total: jobs.length,
       active: activeJobs.length,
-      queued: queuedJobs.length,
-      completed: completedJobs.length,
-      failed: failedJobs.length,
+      queued: countWhere(jobs, (job) => QUEUED_JOB_STATUSES.includes(job.status)),
+      completed: countWhere(jobs, (job) => job.status === "completed"),
+      failed: countWhere(jobs, (job) => job.status === "failed"),
     },
     worker,
     worker_is_stale: workerIsStale,
     worker_heartbeat_label: worker ? formatJobDateTime(worker.heartbeat_at) : "never",
-    ready_accounts: readyAccounts.length,
+    ready_accounts: countWhere(accounts, (account) => account.login_state === "ready"),
     total_accounts: accounts.length,
     needs_polling: needsPolling,
     active_jobs: activeJobs.map((job) => toJobListItem(job, accountById.get(job.account_id) ?? null)),
