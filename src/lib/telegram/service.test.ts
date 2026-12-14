@@ -76,17 +76,14 @@ describe("processJob album policy", () => {
       await vi.advanceTimersByTimeAsync(120_000);
       await result;
       jobRepository.failIfRunningByWorker({ jobId: job.id, workerId: "test-worker", errorMessage: "operation_timeout" });
-      if (phase === "forward") {
-        expect(jobRepository.getById(job.id)?.status).toBe("failed");
-      } else {
-        // Read/connect timeouts defer the job back to pending with backoff instead of failing immediately.
-        expect(jobRepository.getById(job.id)).toMatchObject({
-          status: "pending",
-          worker_id: null,
-          consecutive_transient_errors: 1,
-          last_error_code: "transient_retry_scheduled",
-        });
-      }
+      // Both read/connect and forward timeouts defer the job back to pending with backoff so it auto-continues
+      // after Worker restart; forward timeouts additionally isolate the uncertain album as terminal warn.
+      expect(jobRepository.getById(job.id)).toMatchObject({
+        status: "pending",
+        worker_id: null,
+        consecutive_transient_errors: 1,
+        last_error_code: "transient_retry_scheduled",
+      });
       expect(heartbeats.length).toBeGreaterThan(1);
       expect(attempted).toEqual(phase === "forward" ? [[10, 11]] : []);
       for (const id of [10, 11]) {
@@ -1197,6 +1194,91 @@ describe("processJob album policy", () => {
       failed_messages: 0,
       processed_messages: 2,
     });
+  });
+
+  it("auto-continues subsequent messages after a forward timeout without resending the uncertain album, and stops on fatal auth errors", async () => {
+    vi.useFakeTimers();
+    try {
+      const messages = [
+        { id: 10, groupedId: "album" },
+        { id: 11, groupedId: "album" },
+        { id: 12, message: "after-timeout" },
+      ].map((message) => Object.assign(Object.create(Api.Message.prototype), message) as Api.Message);
+      const forwardedBatches: number[][] = [];
+      let shouldHang = true;
+      const client = {
+        connect: async () => undefined,
+        disconnect: async () => undefined,
+        getMessages: async () => messages,
+        forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+          forwardedBatches.push(options.messages);
+          if (shouldHang) {
+            return new Promise<never>(() => undefined);
+          }
+          return options.messages.map((id) => ({ id: id + 4_000 }));
+        },
+      };
+      vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+      const account = accountRepository.create({ label: "forward-auto-continue", phoneNumber: "+10000000995" })!;
+      const created = jobRepository.create({
+        accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+        startMessageId: 10, endMessageId: 12, mode: "forward", jobOrder: "asc",
+        albumStrategy: "full_group", delaySeconds: 0,
+      })!;
+
+      // First run times out forwarding album [10, 11]; marks both as warn and defers to pending.
+      const firstRun = jobRepository.setStatus(created.id, "running", { worker_id: "worker-1" })!;
+      const firstPromise = expect(processJob(firstRun, "worker-1", () => undefined))
+        .rejects.toMatchObject({ code: "operation_timeout", phase: "forward" });
+      await vi.advanceTimersByTimeAsync(120_000);
+      await firstPromise;
+
+      expect(jobRepository.getById(created.id)).toMatchObject({
+        status: "pending",
+        worker_id: null,
+        consecutive_transient_errors: 1,
+        skipped_messages: 2,
+      });
+      expect(transferRecordRepository.getByJobAndSourceMessageId(created.id, 10)?.status).toBe("warn");
+      expect(transferRecordRepository.getByJobAndSourceMessageId(created.id, 11)?.status).toBe("warn");
+
+      // After retry_after, worker automatically continues with message 12 and never resends [10, 11].
+      shouldHang = false;
+      expect(Date.parse(jobRepository.getById(created.id)!.retry_after!)).toBeGreaterThan(Date.now());
+      vi.advanceTimersByTime(10_000);
+      expect(Date.parse(jobRepository.getById(created.id)!.retry_after!)).toBeLessThanOrEqual(Date.now());
+      const resumed = jobRepository.setStatus(created.id, "running", { worker_id: "worker-2" })!;
+      await processJob(resumed, "worker-2", () => undefined);
+
+      expect(forwardedBatches).toEqual([[10, 11], [12]]);
+      expect(jobRepository.getById(created.id)).toMatchObject({
+        status: "completed",
+        succeeded_messages: 1,
+        skipped_messages: 2,
+        failed_messages: 0,
+        processed_messages: 3,
+        consecutive_transient_errors: 0,
+      });
+
+      // Fatal auth error during connect must NOT auto-defer; it throws so the Worker marks the job failed.
+      const authClient = {
+        connect: async () => { throw new Error("AUTH_KEY_UNREGISTERED"); },
+        disconnect: async () => undefined,
+      };
+      vi.mocked(createTelegramClient).mockResolvedValue({ client: authClient } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+      const fatalJob = jobRepository.create({
+        accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+        startMessageId: 1, endMessageId: 1, mode: "forward", jobOrder: "asc",
+        albumStrategy: "full_group", delaySeconds: 0,
+      })!;
+      const runningFatal = jobRepository.setStatus(fatalJob.id, "running", { worker_id: "worker-fatal" })!;
+      await expect(processJob(runningFatal, "worker-fatal", () => undefined)).rejects.toThrow("AUTH_KEY_UNREGISTERED");
+      expect(jobRepository.getById(fatalJob.id)?.status).toBe("running");
+      expect(jobRepository.failIfRunningByWorker({ jobId: fatalJob.id, workerId: "worker-fatal", errorMessage: "AUTH_KEY_UNREGISTERED" })).toBe(true);
+      expect(jobRepository.getById(fatalJob.id)?.status).toBe("failed");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -3,25 +3,34 @@ import { FloodWaitError, SlowModeWaitError } from "telegram/errors";
 import { JobExecutionError } from "@/lib/telegram/job-execution";
 import {
   computeTransientRetryDelayMs,
+  isFatalJobError,
   isRetryableTimeoutError,
   isTransientTelegramError,
+  isUncertainSendTimeoutError,
+  shouldAutoContinueJobError,
 } from "@/lib/telegram/transient-errors";
 
 describe("transient error classification", () => {
-  it("treats read/connect timeouts as retryable and send/forward/upload timeouts as non-retryable", () => {
+  it("distinguishes read/connect timeouts from uncertain send timeouts, while auto-continuing both", () => {
     for (const phase of ["connect", "search", "fetch_messages", "fetch_album", "download_media", "rate_limit"]) {
       const error = new JobExecutionError("operation_timeout", phase);
       expect(isRetryableTimeoutError(error)).toBe(true);
+      expect(isUncertainSendTimeoutError(error)).toBe(false);
       expect(isTransientTelegramError(error)).toBe(true);
+      expect(shouldAutoContinueJobError(error)).toBe(true);
     }
 
     for (const phase of ["forward", "send_text", "upload_media"]) {
       const error = new JobExecutionError("operation_timeout", phase);
       expect(isRetryableTimeoutError(error)).toBe(false);
+      expect(isUncertainSendTimeoutError(error)).toBe(true);
       expect(isTransientTelegramError(error)).toBe(false);
+      expect(shouldAutoContinueJobError(error)).toBe(true);
     }
 
-    expect(isTransientTelegramError(new JobExecutionError("control_changed", "control_check"))).toBe(false);
+    const controlErr = new JobExecutionError("control_changed", "control_check");
+    expect(isTransientTelegramError(controlErr)).toBe(false);
+    expect(shouldAutoContinueJobError(controlErr)).toBe(false);
   });
 
   it("classifies network resets, timeouts, and Telegram 5xx errors as transient", () => {
@@ -30,15 +39,22 @@ describe("transient error classification", () => {
     expect(isTransientTelegramError(new Error("RPC_CALL_FAIL"))).toBe(true);
     expect(isTransientTelegramError(new Error("TIMEOUT"))).toBe(true);
     expect(isTransientTelegramError(new Error("Client is not connected"))).toBe(true);
+    expect(isTransientTelegramError(new Error("Request was unsuccessful 5 time(s)"))).toBe(true);
   });
 
-  it("never classifies FloodWait, auth/permission, or permanent Telegram errors as transient", () => {
-    expect(isTransientTelegramError(new FloodWaitError({ capture: 60 }))).toBe(false);
-    expect(isTransientTelegramError(new SlowModeWaitError({ capture: 30 }))).toBe(false);
-    expect(isTransientTelegramError(new Error("AUTH_KEY_UNREGISTERED"))).toBe(false);
-    expect(isTransientTelegramError(new Error("CHANNEL_PRIVATE"))).toBe(false);
-    expect(isTransientTelegramError(new Error("CHAT_WRITE_FORBIDDEN"))).toBe(false);
+  it("marks auth/session/permission errors as fatal and stops auto-continue", () => {
+    for (const msg of ["AUTH_KEY_UNREGISTERED", "SESSION_REVOKED", "CHANNEL_PRIVATE", "CHAT_WRITE_FORBIDDEN", "Account not found"]) {
+      const err = new Error(msg);
+      expect(isFatalJobError(err)).toBe(true);
+      expect(shouldAutoContinueJobError(err)).toBe(false);
+      expect(isTransientTelegramError(err)).toBe(false);
+    }
+
+    expect(shouldAutoContinueJobError(new FloodWaitError({ capture: 60 }))).toBe(false);
+    expect(shouldAutoContinueJobError(new SlowModeWaitError({ capture: 30 }))).toBe(false);
     expect(isTransientTelegramError(new Error("Message is protected by Telegram no-forward restrictions"))).toBe(false);
+    // Unexpected non-fatal runtime errors at job level auto-continue up to the consecutive retry cap.
+    expect(shouldAutoContinueJobError(new Error("Unexpected MTProto state error"))).toBe(true);
   });
 
   it("computes bounded exponential retry delays", () => {

@@ -39,6 +39,7 @@ import {
   isTransientTelegramError,
   READ_RPC_MAX_RETRIES,
   READ_RPC_RETRY_BASE_DELAY_MS,
+  shouldAutoContinueJobError,
 } from "@/lib/telegram/transient-errors";
 
 export type StartLoginResult = {
@@ -851,6 +852,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             nextMessageId: execution.sourceMessageId,
             skippedIncrement: uncertainCount,
             resolvedFailedDecrement: resolvedFailedCount,
+            resetTransientErrors: false,
             lastErrorCode: "telegram_delivery_unknown",
             lastErrorMessage: "Send timed out; check target messages before retrying",
           });
@@ -1181,6 +1183,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
                   failedIncrement: copyFailureCount,
                   skippedIncrement: skippedByAlbumPolicy + skippedByFilters + copySkippedCount,
                   resolvedFailedDecrement: resolvedFailedCount,
+                  resetTransientErrors: copiedCount > 0,
                   localSkipsIncrement: skippedByAlbumPolicy + skippedByFilters,
                 });
                 throw copyError;
@@ -1632,7 +1635,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
       execution.log("info", "job_control_observed", { status: current?.status ?? "missing" });
       return;
     }
-    if (isTransientTelegramError(error)) {
+    if (shouldAutoContinueJobError(error)) {
       const errorMessage = safeErrorMessage(error);
       jobRepository.deferForTransientError({
         jobId: job.id,
@@ -1651,8 +1654,13 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
       await execution.run("disconnect", () => client.disconnect(), { timeoutMs: 10_000, checkControl: false });
     } catch (disconnectError) {
       // Continuing would risk a second execution while the old Telegram connection is still alive.
-      // When the job was already deferred (e.g., transient retry or FloodWait), ensure we do not overwrite its pending status.
+      // Defer if the job is still running (e.g. cleanup failed right after completion/error) before exiting Worker.
       execution.log("warn", "disconnect_cleanup_failed", { ...systemErrorFields(disconnectError) });
+      jobRepository.deferForTransientError({
+        jobId: job.id,
+        workerId,
+        errorMessage: "Telegram disconnect timed out; restarting worker to continue",
+      });
       throw new WorkerCleanupError();
     }
   }

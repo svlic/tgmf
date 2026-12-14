@@ -682,6 +682,7 @@ export const jobRepository = {
     localSkipsIncrement?: number;
     forwardConfirmedIncrement?: number;
     forwardUnmappedIncrement?: number;
+    resetTransientErrors?: boolean;
     lastErrorCode?: string | null;
     lastErrorMessage?: string | null;
   }) {
@@ -693,7 +694,7 @@ export const jobRepository = {
     const forwardConfirmedIncrement = payload.forwardConfirmedIncrement ?? 0;
     const forwardUnmappedIncrement = payload.forwardUnmappedIncrement ?? 0;
     const processedIncrement = succeededIncrement + skippedIncrement + failedIncrement - resolvedFailedDecrement;
-    const madeProgress = succeededIncrement > 0 || skippedIncrement > 0;
+    const madeProgress = payload.resetTransientErrors ?? (succeededIncrement > 0 || skippedIncrement > 0);
     const shouldUpdateLastErrorCode = payload.lastErrorCode !== undefined;
     const shouldUpdateLastErrorMessage = payload.lastErrorMessage !== undefined;
 
