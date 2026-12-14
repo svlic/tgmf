@@ -71,6 +71,8 @@ export const schemaStatements = [
     last_send_attempt_at TEXT,
     next_message_id INTEGER,
     worker_id TEXT,
+    retry_after TEXT,
+    consecutive_transient_errors INTEGER NOT NULL DEFAULT 0,
     last_error_code TEXT,
     last_error_message TEXT,
     cancel_requested_at TEXT,

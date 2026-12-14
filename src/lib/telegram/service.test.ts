@@ -76,6 +76,17 @@ describe("processJob album policy", () => {
       await vi.advanceTimersByTimeAsync(120_000);
       await result;
       jobRepository.failIfRunningByWorker({ jobId: job.id, workerId: "test-worker", errorMessage: "operation_timeout" });
+      if (phase === "forward") {
+        expect(jobRepository.getById(job.id)?.status).toBe("failed");
+      } else {
+        // Read/connect timeouts defer the job back to pending with backoff instead of failing immediately.
+        expect(jobRepository.getById(job.id)).toMatchObject({
+          status: "pending",
+          worker_id: null,
+          consecutive_transient_errors: 1,
+          last_error_code: "transient_retry_scheduled",
+        });
+      }
       expect(heartbeats.length).toBeGreaterThan(1);
       expect(attempted).toEqual(phase === "forward" ? [[10, 11]] : []);
       for (const id of [10, 11]) {
@@ -953,6 +964,239 @@ describe("processJob album policy", () => {
     // 11 consecutive successful sends (>= ADAPTIVE_RECOVERY_SUCCESS_STREAK) decayed adaptive pacing below the backed-off value.
     expect(ADAPTIVE_RECOVERY_SUCCESS_STREAK).toBeLessThanOrEqual(11);
     expect(accountRepository.getById(account.id)!.adaptive_interval_ms).toBeLessThan(backedOffInterval);
+  });
+
+  it("retries transient read RPC errors inline without failing the job or skipping messages", async () => {
+    vi.useFakeTimers();
+    try {
+      const messages = [
+        { id: 10, message: "hello" },
+        { id: 11, message: "world" },
+      ].map((message) => Object.assign(Object.create(Api.Message.prototype), message) as Api.Message);
+      let readCalls = 0;
+      const delivered: number[][] = [];
+      const client = {
+        connect: async () => undefined,
+        disconnect: async () => undefined,
+        getMessages: async () => {
+          readCalls += 1;
+          if (readCalls <= 2) {
+            throw Object.assign(new Error("RPC_CALL_FAIL"), { code: 500 });
+          }
+          return messages;
+        },
+        forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+          delivered.push(options.messages);
+          return options.messages.map((id) => ({ id: id + 1_000 }));
+        },
+      };
+      vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+      const account = accountRepository.create({ label: "inline-retry", phoneNumber: "+10000000991" })!;
+      const created = jobRepository.create({
+        accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+        startMessageId: 10, endMessageId: 11, mode: "forward", jobOrder: "asc",
+        albumStrategy: "full_group", delaySeconds: 0,
+      })!;
+      const job = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
+      const runPromise = processJob(job, "test-worker", () => undefined);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await runPromise;
+
+      expect(readCalls).toBe(3);
+      expect(delivered).toEqual([[10], [11]]);
+      expect(jobRepository.getById(created.id)).toMatchObject({
+        status: "completed",
+        succeeded_messages: 2,
+        failed_messages: 0,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("defers a fetch_album timeout to pending with backoff and resumes cleanly without duplicating prior sends", async () => {
+    vi.useFakeTimers();
+    try {
+      const messages = [
+        { id: 10, message: "standalone" },
+        { id: 110, groupedId: "boundary-album" },
+      ].map((message) => Object.assign(Object.create(Api.Message.prototype), message) as Api.Message);
+      const albumMembers = [
+        { id: 110, groupedId: "boundary-album" },
+        { id: 111, groupedId: "boundary-album" },
+      ].map((message) => Object.assign(Object.create(Api.Message.prototype), message) as Api.Message);
+      let albumFetchAttempts = 0;
+      const delivered: number[][] = [];
+      const client = {
+        connect: async () => undefined,
+        disconnect: async () => undefined,
+        getMessages: async (_peer: string, options: { limit?: number; minId?: number }) => {
+          if (options.limit === 25) {
+            albumFetchAttempts += 1;
+            if (albumFetchAttempts === 1) {
+              return new Promise<never>(() => undefined);
+            }
+            return albumMembers;
+          }
+          // Return 100 items on first history page so boundary album at ID 110 triggers fetch_album.
+          if ((options.minId ?? 0) < 10) {
+            return Array.from({ length: 99 }, (_, index) =>
+              Object.assign(Object.create(Api.Message.prototype), { id: 10 + index, message: `m${10 + index}` }) as Api.Message,
+            ).concat([messages[1]]);
+          }
+          return albumMembers;
+        },
+        forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+          delivered.push(options.messages);
+          return options.messages.map((id) => ({ id: id + 5_000 }));
+        },
+      };
+      vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+      const account = accountRepository.create({ label: "album-timeout", phoneNumber: "+10000000992" })!;
+      const created = jobRepository.create({
+        accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+        startMessageId: 10, endMessageId: 111, mode: "forward", jobOrder: "asc",
+        albumStrategy: "full_group", delaySeconds: 0,
+      })!;
+
+      const firstRun = jobRepository.setStatus(created.id, "running", { worker_id: "worker-a" })!;
+      const firstPromise = expect(processJob(firstRun, "worker-a", () => undefined))
+        .rejects.toMatchObject({ code: "operation_timeout", phase: "fetch_album" });
+      await vi.advanceTimersByTimeAsync(120_000);
+      await firstPromise;
+
+      // Worker failIfRunningByWorker is a no-op because processJob already deferred the job to pending.
+      expect(jobRepository.failIfRunningByWorker({ jobId: created.id, workerId: "worker-a", errorMessage: "operation_timeout: fetch_album" })).toBe(false);
+      const deferred = jobRepository.getById(created.id)!;
+      expect(deferred).toMatchObject({
+        status: "pending",
+        worker_id: null,
+        consecutive_transient_errors: 1,
+        last_error_code: "transient_retry_scheduled",
+      });
+      expect(deferred.succeeded_messages).toBe(99);
+
+      // Advance past retry_after (10s) and resume; previously sent 99 messages are not re-sent.
+      vi.advanceTimersByTime(10_000);
+      const resumed = jobRepository.setStatus(created.id, "running", { worker_id: "worker-b" })!;
+      await processJob(resumed, "worker-b", () => undefined);
+
+      expect(albumFetchAttempts).toBe(2);
+      expect(delivered.length).toBe(100);
+      expect(delivered.at(-1)).toEqual([110, 111]);
+      expect(jobRepository.getById(created.id)).toMatchObject({
+        status: "completed",
+        succeeded_messages: 101,
+        failed_messages: 0,
+        consecutive_transient_errors: 0,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("defers transient network disconnect during forward without marking the message permanently failed", async () => {
+    const messages = [
+      { id: 10, message: "first" },
+      { id: 11, message: "second" },
+    ].map((message) => Object.assign(Object.create(Api.Message.prototype), message) as Api.Message);
+    let forwardCalls = 0;
+    const delivered: number[][] = [];
+    const client = {
+      connect: async () => undefined,
+      disconnect: async () => undefined,
+      getMessages: async () => messages,
+      forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+        forwardCalls += 1;
+        if (forwardCalls === 2) {
+          throw Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" });
+        }
+        delivered.push(options.messages);
+        return options.messages.map((id) => ({ id: id + 2_000 }));
+      },
+    };
+    vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+    const account = accountRepository.create({ label: "net-reset", phoneNumber: "+10000000993" })!;
+    const created = jobRepository.create({
+      accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+      startMessageId: 10, endMessageId: 11, mode: "forward", jobOrder: "asc",
+      albumStrategy: "full_group", delaySeconds: 0,
+    })!;
+
+    const firstRun = jobRepository.setStatus(created.id, "running", { worker_id: "worker-1" })!;
+    await processJob(firstRun, "worker-1", () => undefined);
+
+    expect(jobRepository.getById(created.id)).toMatchObject({
+      status: "pending",
+      next_message_id: 11,
+      succeeded_messages: 1,
+      failed_messages: 0,
+      consecutive_transient_errors: 1,
+    });
+    expect(transferRecordRepository.getByJobAndSourceMessageId(created.id, 11)).toBeNull();
+
+    const resumed = jobRepository.setStatus(created.id, "running", { worker_id: "worker-2" })!;
+    await processJob(resumed, "worker-2", () => undefined);
+
+    expect(delivered).toEqual([[10], [11]]);
+    expect(jobRepository.getById(created.id)).toMatchObject({
+      status: "completed",
+      succeeded_messages: 2,
+      failed_messages: 0,
+      processed_messages: 2,
+    });
+  });
+
+  it("resumes a failed job, retries failed messages, and reconciles failed_messages to 0 on completion", async () => {
+    const messages = [
+      { id: 10, message: "ok" },
+      { id: 11, message: "flaky" },
+    ].map((message) => Object.assign(Object.create(Api.Message.prototype), message) as Api.Message);
+    let failSecond = true;
+    const delivered: number[][] = [];
+    const client = {
+      connect: async () => undefined,
+      disconnect: async () => undefined,
+      getMessages: async () => messages,
+      forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+        if (failSecond && options.messages.includes(11)) {
+          throw new Error("CHAT_WRITE_FORBIDDEN");
+        }
+        delivered.push(options.messages);
+        return options.messages.map((id) => ({ id: id + 3_000 }));
+      },
+    };
+    vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+    const account = accountRepository.create({ label: "resume-failed", phoneNumber: "+10000000994" })!;
+    const created = jobRepository.create({
+      accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+      startMessageId: 10, endMessageId: 11, mode: "forward", jobOrder: "asc",
+      albumStrategy: "full_group", delaySeconds: 0,
+    })!;
+
+    const firstRun = jobRepository.setStatus(created.id, "running", { worker_id: "worker-1" })!;
+    await processJob(firstRun, "worker-1", () => undefined);
+
+    expect(jobRepository.getById(created.id)).toMatchObject({
+      status: "failed",
+      succeeded_messages: 1,
+      failed_messages: 1,
+      processed_messages: 2,
+    });
+
+    // User resolves the permission issue and clicks Resume on the failed job.
+    failSecond = false;
+    jobRepository.requestResume(created.id);
+    const resumed = jobRepository.setStatus(created.id, "running", { worker_id: "worker-2" })!;
+    await processJob(resumed, "worker-2", () => undefined);
+
+    expect(delivered).toEqual([[10], [11]]);
+    expect(jobRepository.getById(created.id)).toMatchObject({
+      status: "completed",
+      succeeded_messages: 2,
+      failed_messages: 0,
+      processed_messages: 2,
+    });
   });
 });
 

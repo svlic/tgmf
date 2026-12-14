@@ -141,7 +141,11 @@ export function JobDetailLive({ initial }: JobDetailLiveProps) {
           </div>
           <JobActionButtons jobId={job.id} status={job.status} />
           {job.last_error_message && job.last_error_code !== "telegram_flood_wait" ? (
-            <p className="rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive">
+            <p className={
+              job.last_error_code === "transient_retry_scheduled"
+                ? "rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning-foreground"
+                : "rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+            }>
               {job.last_error_message}
             </p>
           ) : null}

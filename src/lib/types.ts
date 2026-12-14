@@ -84,6 +84,8 @@ export type SyncJobRow = {
   last_send_attempt_at: string | null;
   next_message_id: number | null;
   worker_id: string | null;
+  retry_after: string | null;
+  consecutive_transient_errors: number;
   last_error_code: string | null;
   last_error_message: string | null;
   cancel_requested_at: string | null;

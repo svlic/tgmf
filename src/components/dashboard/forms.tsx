@@ -749,7 +749,7 @@ export function JobActionButtons({ jobId, status }: { jobId: string; status: str
         onClick={() => {
           void runAction("resume", `/api/jobs/${jobId}/resume`, "Resuming job...", "Job resumed");
         }}
-        disabled={disabled || status !== "paused"}
+        disabled={disabled || !["paused", "failed"].includes(status)}
       >
         {pendingAction === "resume" ? "Resuming..." : "Resume"}
       </Button>

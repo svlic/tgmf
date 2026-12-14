@@ -579,3 +579,92 @@ describe("stale running job reclaim", () => {
     expect(claimed?.worker_id).toBe("survivor");
   });
 });
+
+describe("transient retry scheduling and failed job recovery", () => {
+  it("defers transient errors with exponential retry_after, resets counter on progress, and fails after max retries", () => {
+    vi.useFakeTimers();
+    try {
+      const { job } = createReadyAccountAndJob("transient-retry", "+10000000051");
+      jobRepository.setStatus(job.id, "running", { worker_id: "worker-1" });
+
+      const first = jobRepository.deferForTransientError({
+        jobId: job.id,
+        workerId: "worker-1",
+        errorMessage: "operation_timeout: fetch_album",
+        maxRetries: 2,
+      });
+      expect(first.deferred).toBe(true);
+      expect(first.attempts).toBe(1);
+      expect(jobRepository.getById(job.id)).toMatchObject({
+        status: "pending",
+        worker_id: null,
+        consecutive_transient_errors: 1,
+        last_error_code: "transient_retry_scheduled",
+      });
+      // Cannot be claimed before retry_after (10s).
+      vi.advanceTimersByTime(9_999);
+      expect(jobRepository.claimNext("worker-2")).toBeNull();
+      vi.advanceTimersByTime(1);
+      expect(jobRepository.claimNext("worker-2")?.id).toBe(job.id);
+
+      // Making progress resets consecutive_transient_errors and clears transient error banner.
+      jobRepository.recordProgress(job.id, { nextMessageId: 2, succeededIncrement: 1 });
+      expect(jobRepository.getById(job.id)).toMatchObject({
+        consecutive_transient_errors: 0,
+        last_error_code: null,
+        last_error_message: null,
+      });
+
+      // Exceeding maxRetries (2) marks the job failed.
+      const r1 = jobRepository.deferForTransientError({
+        jobId: job.id,
+        workerId: "worker-2",
+        errorMessage: "operation_timeout: fetch_album",
+        maxRetries: 2,
+      });
+      expect(r1.deferred).toBe(true);
+      vi.advanceTimersByTime(10_000);
+      expect(jobRepository.claimNext("worker-3")?.id).toBe(job.id);
+
+      const r2 = jobRepository.deferForTransientError({
+        jobId: job.id,
+        workerId: "worker-3",
+        errorMessage: "operation_timeout: fetch_album",
+        maxRetries: 2,
+      });
+      expect(r2.deferred).toBe(true);
+      vi.advanceTimersByTime(29_999);
+      expect(jobRepository.claimNext("worker-4")).toBeNull();
+      vi.advanceTimersByTime(1);
+      expect(jobRepository.claimNext("worker-4")?.id).toBe(job.id);
+
+      const r3 = jobRepository.deferForTransientError({
+        jobId: job.id,
+        workerId: "worker-4",
+        errorMessage: "operation_timeout: fetch_album",
+        maxRetries: 2,
+      });
+      expect(r3.deferred).toBe(false);
+      expect(jobRepository.getById(job.id)).toMatchObject({
+        status: "failed",
+        worker_id: null,
+        retry_after: null,
+        last_error_code: "transient_retries_exhausted",
+      });
+
+      // Manual resume re-queues a failed job and resets its retry budget.
+      const resumed = jobRepository.requestResume(job.id);
+      expect(resumed).toMatchObject({
+        status: "pending",
+        worker_id: null,
+        finished_at: null,
+        consecutive_transient_errors: 0,
+        last_error_code: null,
+        last_error_message: null,
+      });
+      expect(jobRepository.claimNext("worker-5")?.id).toBe(job.id);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

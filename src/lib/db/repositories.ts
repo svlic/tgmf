@@ -26,6 +26,10 @@ import {
   LONG_FLOOD_WAIT_SECONDS,
   type FloodWaitKind,
 } from "@/lib/telegram/flood-wait";
+import {
+  computeTransientRetryDelayMs,
+  MAX_CONSECUTIVE_TRANSIENT_ERRORS,
+} from "@/lib/telegram/transient-errors";
 
 function logControlWorkerSnapshot(jobId: string) {
   // Optional diagnostics must not turn an accepted control action into an API failure.
@@ -380,10 +384,19 @@ export const jobRepository = {
   },
   requestResume(id: string) {
     const result = getDb().prepare(
-      `UPDATE sync_jobs SET status = 'pending', worker_id = NULL, updated_at = ?
-       WHERE id = ? AND status = 'paused'`,
+      `UPDATE sync_jobs
+       SET status = 'pending',
+           worker_id = NULL,
+           finished_at = NULL,
+           cancel_requested_at = NULL,
+           retry_after = NULL,
+           consecutive_transient_errors = 0,
+           last_error_code = CASE WHEN status = 'failed' THEN NULL ELSE last_error_code END,
+           last_error_message = CASE WHEN status = 'failed' THEN NULL ELSE last_error_message END,
+           updated_at = ?
+       WHERE id = ? AND status IN ('paused', 'failed')`,
     ).run(nowIso(), id);
-    if (!result.changes) throw new Error("Only paused jobs can be resumed");
+    if (!result.changes) throw new Error("Only paused or failed jobs can be resumed");
     systemLog("info", "job_resume_requested", { jobId: id });
     logControlWorkerSnapshot(id);
     return this.getById(id);
@@ -437,6 +450,7 @@ export const jobRepository = {
            FROM sync_jobs
            JOIN telegram_accounts ON telegram_accounts.id = sync_jobs.account_id
            WHERE sync_jobs.status = 'pending'
+             AND (sync_jobs.retry_after IS NULL OR sync_jobs.retry_after <= ?)
              AND (telegram_accounts.flood_wait_until IS NULL OR telegram_accounts.flood_wait_until <= ?)
              AND NOT EXISTS (
                SELECT 1 FROM sync_jobs active_job
@@ -446,7 +460,7 @@ export const jobRepository = {
            ORDER BY sync_jobs.created_at ASC
            LIMIT 1`,
         )
-        .get(now) as { id: string } | undefined;
+        .get(now, now) as { id: string } | undefined;
       if (!candidate) {
         return null;
       }
@@ -454,7 +468,7 @@ export const jobRepository = {
       const result = getDb()
         .prepare(
           `UPDATE sync_jobs
-           SET status = 'running', worker_id = ?, started_at = COALESCE(started_at, ?), updated_at = ?
+           SET status = 'running', worker_id = ?, retry_after = NULL, started_at = COALESCE(started_at, ?), updated_at = ?
            WHERE id = ? AND status = 'pending'`,
         )
         .run(workerId, now, now, candidate.id);
@@ -469,11 +483,95 @@ export const jobRepository = {
   failIfRunningByWorker(input: { jobId: string; workerId: string; errorMessage: string }) {
     const result = getDb().prepare(
       `UPDATE sync_jobs
-       SET status = 'failed', finished_at = ?, last_error_code = 'worker_job_failed',
+       SET status = 'failed', worker_id = NULL, retry_after = NULL, finished_at = ?, last_error_code = 'worker_job_failed',
            last_error_message = ?, updated_at = ?
        WHERE id = ? AND status = 'running' AND worker_id = ?`,
     ).run(nowIso(), input.errorMessage, nowIso(), input.jobId, input.workerId);
     return result.changes > 0;
+  },
+  deferForTransientError(input: {
+    jobId: string;
+    workerId: string;
+    errorMessage: string;
+    errorCode?: string;
+    maxRetries?: number;
+  }): { deferred: boolean; attempts: number; retryAfter: string | null } {
+    const now = new Date();
+    const updatedAt = now.toISOString();
+    const maxRetries = input.maxRetries ?? MAX_CONSECUTIVE_TRANSIENT_ERRORS;
+    return getDb().transaction(() => {
+      const job = this.getById(input.jobId);
+      if (!job || job.status !== "running" || job.worker_id !== input.workerId) {
+        return { deferred: false, attempts: 0, retryAfter: null };
+      }
+
+      const nextAttempts = job.consecutive_transient_errors + 1;
+      if (nextAttempts > maxRetries) {
+        getDb().prepare(
+          `UPDATE sync_jobs
+           SET status = 'failed',
+               worker_id = NULL,
+               retry_after = NULL,
+               consecutive_transient_errors = ?,
+               finished_at = ?,
+               last_error_code = ?,
+               last_error_message = ?,
+               updated_at = ?
+           WHERE id = ? AND status = 'running' AND worker_id = ?`,
+        ).run(
+          nextAttempts,
+          updatedAt,
+          input.errorCode ?? "transient_retries_exhausted",
+          `${input.errorMessage} (failed after ${maxRetries} automatic retries; resume to continue)`,
+          updatedAt,
+          input.jobId,
+          input.workerId,
+        );
+        systemLog("error", "job_transient_retries_exhausted", {
+          jobId: input.jobId,
+          workerId: input.workerId,
+          attempts: nextAttempts,
+          maxRetries,
+          errorMessage: input.errorMessage,
+        });
+        return { deferred: false, attempts: nextAttempts, retryAfter: null };
+      }
+
+      const delayMs = computeTransientRetryDelayMs(nextAttempts);
+      const retryAfter = new Date(now.getTime() + delayMs).toISOString();
+      const result = getDb().prepare(
+        `UPDATE sync_jobs
+         SET status = 'pending',
+             worker_id = NULL,
+             retry_after = ?,
+             consecutive_transient_errors = ?,
+             last_error_code = ?,
+             last_error_message = ?,
+             updated_at = ?
+         WHERE id = ? AND status = 'running' AND worker_id = ?`,
+      ).run(
+        retryAfter,
+        nextAttempts,
+        input.errorCode ?? "transient_retry_scheduled",
+        `${input.errorMessage} (retry ${nextAttempts}/${maxRetries} scheduled)`,
+        updatedAt,
+        input.jobId,
+        input.workerId,
+      );
+      if (result.changes === 0) {
+        return { deferred: false, attempts: nextAttempts, retryAfter: null };
+      }
+      systemLog("warn", "job_transient_retry_scheduled", {
+        jobId: input.jobId,
+        workerId: input.workerId,
+        attempts: nextAttempts,
+        maxRetries,
+        delayMs,
+        retryAfter,
+        errorMessage: input.errorMessage,
+      });
+      return { deferred: true, attempts: nextAttempts, retryAfter };
+    })();
   },
   deferForFloodWait(input: {
     jobId: string;
@@ -580,6 +678,7 @@ export const jobRepository = {
     succeededIncrement?: number;
     skippedIncrement?: number;
     failedIncrement?: number;
+    resolvedFailedDecrement?: number;
     localSkipsIncrement?: number;
     forwardConfirmedIncrement?: number;
     forwardUnmappedIncrement?: number;
@@ -589,25 +688,37 @@ export const jobRepository = {
     const succeededIncrement = payload.succeededIncrement ?? 0;
     const skippedIncrement = payload.skippedIncrement ?? 0;
     const failedIncrement = payload.failedIncrement ?? 0;
+    const resolvedFailedDecrement = payload.resolvedFailedDecrement ?? 0;
     const localSkipsIncrement = payload.localSkipsIncrement ?? 0;
     const forwardConfirmedIncrement = payload.forwardConfirmedIncrement ?? 0;
     const forwardUnmappedIncrement = payload.forwardUnmappedIncrement ?? 0;
-    const processedIncrement = succeededIncrement + skippedIncrement + failedIncrement;
+    const processedIncrement = succeededIncrement + skippedIncrement + failedIncrement - resolvedFailedDecrement;
+    const madeProgress = succeededIncrement > 0 || skippedIncrement > 0;
     const shouldUpdateLastErrorCode = payload.lastErrorCode !== undefined;
     const shouldUpdateLastErrorMessage = payload.lastErrorMessage !== undefined;
 
     const result = getDb().prepare(
       `UPDATE sync_jobs
        SET next_message_id = ?,
-           processed_messages = processed_messages + ?,
+           processed_messages = MAX(0, processed_messages + ?),
            succeeded_messages = succeeded_messages + ?,
            skipped_messages = skipped_messages + ?,
-           failed_messages = failed_messages + ?,
+           failed_messages = MAX(0, failed_messages + ? - ?),
            local_skips = local_skips + ?,
            forward_confirmed = forward_confirmed + ?,
            forward_unmapped = forward_unmapped + ?,
-           last_error_code = CASE WHEN ? THEN ? ELSE last_error_code END,
-           last_error_message = CASE WHEN ? THEN ? ELSE last_error_message END,
+           consecutive_transient_errors = CASE WHEN ? THEN 0 ELSE consecutive_transient_errors END,
+           retry_after = CASE WHEN ? THEN NULL ELSE retry_after END,
+           last_error_code = CASE
+             WHEN ? THEN ?
+             WHEN ? AND last_error_code = 'transient_retry_scheduled' THEN NULL
+             ELSE last_error_code
+           END,
+           last_error_message = CASE
+             WHEN ? THEN ?
+             WHEN ? AND last_error_code = 'transient_retry_scheduled' THEN NULL
+             ELSE last_error_message
+           END,
            updated_at = ?
        WHERE id = ?`,
     ).run(
@@ -616,13 +727,18 @@ export const jobRepository = {
       succeededIncrement,
       skippedIncrement,
       failedIncrement,
+      resolvedFailedDecrement,
       localSkipsIncrement,
       forwardConfirmedIncrement,
       forwardUnmappedIncrement,
+      madeProgress ? 1 : 0,
+      madeProgress ? 1 : 0,
       shouldUpdateLastErrorCode ? 1 : 0,
       payload.lastErrorCode ?? null,
+      madeProgress ? 1 : 0,
       shouldUpdateLastErrorMessage ? 1 : 0,
       payload.lastErrorMessage ?? null,
+      madeProgress ? 1 : 0,
       nowIso(),
       id,
     );
@@ -683,6 +799,16 @@ export const transferRecordRepository = {
       .prepare(
         `SELECT source_message_id FROM message_transfer_records
          WHERE job_id = ? AND status IN ('sent', 'warn', 'skipped')`,
+      )
+      .all(jobId) as Array<{ source_message_id: number }>;
+    return new Set(rows.map((row) => row.source_message_id));
+  },
+
+  listFailedSourceMessageIds(jobId: string) {
+    const rows = getDb()
+      .prepare(
+        `SELECT source_message_id FROM message_transfer_records
+         WHERE job_id = ? AND status = 'failed'`,
       )
       .all(jobId) as Array<{ source_message_id: number }>;
     return new Set(rows.map((row) => row.source_message_id));

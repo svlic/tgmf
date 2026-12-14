@@ -13,6 +13,7 @@ import {
 } from "@/lib/db/repositories";
 import { parseAllowedMediaTypeList } from "@/lib/media-types";
 import type { AllowedMediaType, DialogCacheRow, SyncJobRow } from "@/lib/types";
+import { systemErrorFields } from "@/lib/logger";
 import { nowIso, safeErrorMessage, sleep } from "@/lib/utils";
 import {
   filterMessagesByTextFilter,
@@ -34,6 +35,11 @@ import {
 } from "@/lib/telegram/flood-wait";
 import { AccountSendLimiter } from "@/lib/telegram/send-limiter";
 import { JobExecution, JobExecutionError } from "@/lib/telegram/job-execution";
+import {
+  isTransientTelegramError,
+  READ_RPC_MAX_RETRIES,
+  READ_RPC_RETRY_BASE_DELAY_MS,
+} from "@/lib/telegram/transient-errors";
 
 export type StartLoginResult = {
   loginState: "awaiting_code";
@@ -772,79 +778,108 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
   let recoveryWindowStartedAt: number | null = null;
   let floodDuringSend = false;
   const telegramAttempt: TelegramAttempt = async (kind, attempt, sourceMessageIds = [], phase = kind) => {
-    const account = accountRepository.getById(job.account_id);
-    const minimumIntervalMs = resolveTelegramAttemptIntervalMs(
-      kind,
-      configuredIntervalMs,
-      account?.adaptive_interval_ms ?? 0,
-    );
-    const limiter = kind === "read" ? accountReadLimiter : accountSendLimiter;
-    // Only one job executes in this Worker. Keep pacing separate from the network deadline.
-    await execution.run("rate_limit", () => limiter.run(job.account_id, minimumIntervalMs, async () => undefined), {
-      timeoutMs: minimumIntervalMs + 10_000,
-    });
-    try {
-      const result = await execution.run(phase, async () => {
-        if (kind !== "read") {
-          const ownsJob = jobRepository.recordSendAttempt({
-            jobId: job.id,
-            accountId: job.account_id,
-            workerId,
-            attemptedAt: nowIso(),
-            forward: kind === "forward",
-          });
-          if (!ownsJob) {
-            throw new JobExecutionError("control_changed", kind);
+    const maxAttempts = kind === "read" && phase !== "download_media" ? READ_RPC_MAX_RETRIES + 1 : 1;
+    for (let attemptNumber = 1; attemptNumber <= maxAttempts; attemptNumber += 1) {
+      const account = accountRepository.getById(job.account_id);
+      const minimumIntervalMs = resolveTelegramAttemptIntervalMs(
+        kind,
+        configuredIntervalMs,
+        account?.adaptive_interval_ms ?? 0,
+      );
+      const limiter = kind === "read" ? accountReadLimiter : accountSendLimiter;
+      // Only one job executes in this Worker. Keep pacing separate from the network deadline.
+      await execution.run("rate_limit", () => limiter.run(job.account_id, minimumIntervalMs, async () => undefined), {
+        timeoutMs: minimumIntervalMs + 10_000,
+      });
+      try {
+        const result = await execution.run(phase, async () => {
+          if (kind !== "read") {
+            const ownsJob = jobRepository.recordSendAttempt({
+              jobId: job.id,
+              accountId: job.account_id,
+              workerId,
+              attemptedAt: nowIso(),
+              forward: kind === "forward",
+            });
+            if (!ownsJob) {
+              throw new JobExecutionError("control_changed", kind);
+            }
+          }
+          return attempt();
+        }, { interruptible: kind === "read" && phase !== "download_media" });
+        if (shouldRecordTelegramSuccess(kind)) {
+          const completedAt = Date.now();
+          successfulSendStreak += 1;
+          if (recoveryWindowStartedAt === null) {
+            recoveryWindowStartedAt = completedAt;
+          }
+          if (shouldTriggerAdaptiveRecovery({
+            successfulSendStreak,
+            cleanWindowElapsedMs: completedAt - recoveryWindowStartedAt,
+          })) {
+            successfulSendStreak = 0;
+            recoveryWindowStartedAt = null;
+            accountRepository.recordTelegramSuccess(job.account_id, configuredIntervalMs);
           }
         }
-        return attempt();
-      }, { interruptible: kind === "read" && phase !== "download_media" });
-      if (shouldRecordTelegramSuccess(kind)) {
-        const completedAt = Date.now();
-        successfulSendStreak += 1;
-        if (recoveryWindowStartedAt === null) {
-          recoveryWindowStartedAt = completedAt;
-        }
-        if (shouldTriggerAdaptiveRecovery({
-          successfulSendStreak,
-          cleanWindowElapsedMs: completedAt - recoveryWindowStartedAt,
-        })) {
+        return result;
+      } catch (error) {
+        if (kind !== "read") {
+          floodDuringSend = getTelegramFloodWaitInfo(error) !== null;
           successfulSendStreak = 0;
           recoveryWindowStartedAt = null;
-          accountRepository.recordTelegramSuccess(job.account_id, configuredIntervalMs);
         }
-      }
-      return result;
-    } catch (error) {
-      if (kind !== "read") {
-        floodDuringSend = getTelegramFloodWaitInfo(error) !== null;
-        successfulSendStreak = 0;
-        recoveryWindowStartedAt = null;
-      }
-      if (error instanceof JobExecutionError && error.code === "operation_timeout" && kind !== "read") {
-        // A lost response is not evidence of a failed send. Do not automatically resend it on resume.
-        let uncertainCount = 0;
-        const uncertainRecords: Parameters<typeof transferRecordRepository.upsertMany>[0][number][] = [];
-        for (const sourceMessageId of sourceMessageIds) {
-          const existing = transferRecordRepository.getByJobAndSourceMessageId(job.id, sourceMessageId);
-          if (existing && TERMINAL_TRANSFER_STATUSES.has(existing.status)) continue;
-          uncertainRecords.push({
-            jobId: job.id, sourceMessageId, status: "warn",
-            errorReason: "Send timed out; Telegram delivery is unknown. Check the target before retrying.",
+        if (error instanceof JobExecutionError && error.code === "operation_timeout" && kind !== "read") {
+          // A lost response is not evidence of a failed send. Do not automatically resend it on resume.
+          let uncertainCount = 0;
+          let resolvedFailedCount = 0;
+          const uncertainRecords: Parameters<typeof transferRecordRepository.upsertMany>[0][number][] = [];
+          for (const sourceMessageId of sourceMessageIds) {
+            const existing = transferRecordRepository.getByJobAndSourceMessageId(job.id, sourceMessageId);
+            if (existing && TERMINAL_TRANSFER_STATUSES.has(existing.status)) continue;
+            if (existing?.status === "failed") {
+              resolvedFailedCount += 1;
+            }
+            uncertainRecords.push({
+              jobId: job.id, sourceMessageId, status: "warn",
+              errorReason: "Send timed out; Telegram delivery is unknown. Check the target before retrying.",
+            });
+            uncertainCount += 1;
+          }
+          transferRecordRepository.upsertMany(uncertainRecords);
+          jobRepository.recordProgress(job.id, {
+            nextMessageId: execution.sourceMessageId,
+            skippedIncrement: uncertainCount,
+            resolvedFailedDecrement: resolvedFailedCount,
+            lastErrorCode: "telegram_delivery_unknown",
+            lastErrorMessage: "Send timed out; check target messages before retrying",
           });
-          uncertainCount += 1;
+          execution.log("error", "delivery_unknown", { kind, messageCount: uncertainCount });
+          throw error;
         }
-        transferRecordRepository.upsertMany(uncertainRecords);
-        jobRepository.recordProgress(job.id, {
-          nextMessageId: execution.sourceMessageId,
-          skippedIncrement: uncertainCount,
-          lastErrorCode: "telegram_delivery_unknown",
-          lastErrorMessage: "Send timed out; check target messages before retrying",
-        });
-        execution.log("error", "delivery_unknown", { kind, messageCount: uncertainCount });
+        const canRetryRead = kind === "read"
+          && phase !== "download_media"
+          && attemptNumber < maxAttempts
+          && !(error instanceof JobExecutionError)
+          && isTransientTelegramError(error);
+        if (canRetryRead) {
+          const retryDelayMs = READ_RPC_RETRY_BASE_DELAY_MS * attemptNumber;
+          execution.log("warn", "read_rpc_retry", {
+            phase,
+            attempt: attemptNumber,
+            maxAttempts,
+            retryDelayMs,
+            errorMessage: safeErrorMessage(error),
+          });
+          await execution.run("rate_limit", () => sleep(retryDelayMs), {
+            timeoutMs: retryDelayMs + 10_000,
+          });
+          continue;
+        }
+        throw error;
       }
-      throw error;
     }
+    throw new Error(`Unreachable telegramAttempt loop exit for phase ${phase}`);
   };
 
   try {
@@ -852,6 +887,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
     const mediaFilter = new Set(parseAllowedMediaTypeList(job.allowed_media_types));
     const textFilter = parseMessageTextFilterFromJob(job);
     const terminalSourceIds = transferRecordRepository.listTerminalSourceMessageIds(job.id);
+    const failedSourceIds = transferRecordRepository.listFailedSourceMessageIds(job.id);
     const groupedMessagesCache = new Map<string, MessageLike[]>();
     const alreadyTransferredFlushThreshold = 50;
     let pendingAlreadyTransferredCount = 0;
@@ -878,8 +914,12 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
       pendingAlreadyTransferredCount = 0;
     };
 
-    const markTerminal = (sourceMessageId: number) => {
+    const markTerminal = (sourceMessageId: number): number => {
       terminalSourceIds.add(sourceMessageId);
+      if (failedSourceIds.delete(sourceMessageId)) {
+        return 1;
+      }
+      return 0;
     };
 
     const processExistingMessage = async (
@@ -920,6 +960,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         }
 
         let skippedByAlbumPolicy = 0;
+        let resolvedFailedCount = 0;
         const skippedAlbumRecords: Parameters<typeof transferRecordRepository.upsertMany>[0][number][] = [];
         if (job.album_strategy === "captioned_only" && groupedIdKey) {
           const partition = partitionCaptionedAlbumMessages(messagesToForward);
@@ -939,13 +980,14 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
               status: "skipped",
               errorReason: "Skipped by captioned_only policy",
             });
-            markTerminal(message.id);
+            resolvedFailedCount += markTerminal(message.id);
           });
           transferRecordRepository.upsertMany(skippedAlbumRecords);
           if (!partition.selected) {
             jobRepository.recordProgress(job.id, {
               nextMessageId,
               skippedIncrement: skippedByAlbumPolicy,
+              resolvedFailedDecrement: resolvedFailedCount,
               localSkipsIncrement: skippedByAlbumPolicy,
             });
             return false;
@@ -992,7 +1034,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             status: "skipped",
             errorReason: reason,
           });
-          markTerminal(message.id);
+          resolvedFailedCount += markTerminal(message.id);
         });
         transferRecordRepository.upsertMany(filterSkipRecords);
 
@@ -1001,6 +1043,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             jobRepository.recordProgress(job.id, {
               nextMessageId,
               skippedIncrement: skippedByAlbumPolicy + (messagesToForward.length === 0 ? skippedByFilters : 0),
+              resolvedFailedDecrement: resolvedFailedCount,
               localSkipsIncrement: skippedByAlbumPolicy + (messagesToForward.length === 0 ? skippedByFilters : 0),
             });
             return false;
@@ -1010,6 +1053,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             jobRepository.recordProgress(job.id, {
               nextMessageId,
               skippedIncrement: skippedByAlbumPolicy + skippedByFilters,
+              resolvedFailedDecrement: resolvedFailedCount,
               localSkipsIncrement: skippedByAlbumPolicy + skippedByFilters,
             });
             return false;
@@ -1028,7 +1072,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
               mediaGroupId: getGroupedIdKey(forwardedMessage),
               status: "sent",
             });
-            markTerminal(forwardedMessage.id);
+            resolvedFailedCount += markTerminal(forwardedMessage.id);
           });
           undelivered.forEach(({ sourceMessage: unmappedMessage }) => {
             recordsToUpsert.push({
@@ -1038,7 +1082,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
               status: "warn",
               errorReason: MISSING_TARGET_MESSAGE_ERROR,
             });
-            markTerminal(unmappedMessage.id);
+            resolvedFailedCount += markTerminal(unmappedMessage.id);
           });
           forwardResult.skipped.forEach((message) => {
             if (!message.id) {
@@ -1051,13 +1095,14 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
               status: "skipped",
               errorReason: "Skipped because message is not forwardable",
             });
-            markTerminal(message.id);
+            resolvedFailedCount += markTerminal(message.id);
           });
           transferRecordRepository.upsertMany(recordsToUpsert);
           jobRepository.recordProgress(job.id, {
             nextMessageId,
             succeededIncrement: delivered.length,
             skippedIncrement: skippedByAlbumPolicy + skippedByFilters + forwardResult.skipped.length + undelivered.length,
+            resolvedFailedDecrement: resolvedFailedCount,
             localSkipsIncrement: skippedByAlbumPolicy + skippedByFilters + forwardResult.skipped.length,
             forwardConfirmedIncrement: delivered.length,
             forwardUnmappedIncrement: undelivered.length,
@@ -1111,7 +1156,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
                   mediaGroupId: getGroupedIdKey(copyableMessage),
                   status: "sent",
                 });
-                markTerminal(copyableMessage.id);
+                resolvedFailedCount += markTerminal(copyableMessage.id);
               } else {
                 copySkippedCount += 1;
                 transferRecordRepository.upsert({
@@ -1121,23 +1166,32 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
                   status: "warn",
                   errorReason: copyOutcome.errorReason,
                 });
-                markTerminal(copyableMessage.id);
+                resolvedFailedCount += markTerminal(copyableMessage.id);
               }
             } catch (copyError) {
-              if (copyError instanceof JobExecutionError || getTelegramFloodWaitInfo(copyError) !== null) {
-                // Preserve already-confirmed members when control changes, FloodWait interrupts, or a later member times out.
+              if (
+                copyError instanceof JobExecutionError
+                || getTelegramFloodWaitInfo(copyError) !== null
+                || isTransientTelegramError(copyError)
+              ) {
+                // Preserve already-confirmed members when control changes, FloodWait interrupts, or transient failures/timeouts occur.
                 jobRepository.recordProgress(job.id, {
                   nextMessageId: messageId,
                   succeededIncrement: copiedCount,
                   failedIncrement: copyFailureCount,
                   skippedIncrement: skippedByAlbumPolicy + skippedByFilters + copySkippedCount,
+                  resolvedFailedDecrement: resolvedFailedCount,
                   localSkipsIncrement: skippedByAlbumPolicy + skippedByFilters,
                 });
                 throw copyError;
               }
 
               const copyErrorMessage = safeErrorMessage(copyError);
-              copyFailureCount += 1;
+              const alreadyFailed = failedSourceIds.has(copyableMessage.id);
+              if (!alreadyFailed) {
+                copyFailureCount += 1;
+                failedSourceIds.add(copyableMessage.id);
+              }
               lastCopyError = copyErrorMessage;
               transferRecordRepository.upsert({
                 jobId: job.id,
@@ -1154,6 +1208,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             succeededIncrement: copiedCount,
             failedIncrement: copyFailureCount,
             skippedIncrement: skippedByAlbumPolicy + skippedByFilters + copySkippedCount,
+            resolvedFailedDecrement: resolvedFailedCount,
             lastErrorCode: copyFailureCount > 0 ? "message_transfer_failed" : null,
             lastErrorMessage: lastCopyError,
           });
@@ -1175,9 +1230,18 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
           });
           return true;
         }
+        if (isTransientTelegramError(error)) {
+          // Persist cursor at the interrupted message so reconnect/retry resumes cleanly without skipping it.
+          jobRepository.recordProgress(job.id, { nextMessageId: messageId });
+          throw error;
+        }
 
         flushAlreadyTransferredProgress(nextMessageId);
         const errorMessage = safeErrorMessage(error);
+        const alreadyFailed = failedSourceIds.has(messageId);
+        if (!alreadyFailed) {
+          failedSourceIds.add(messageId);
+        }
         transferRecordRepository.upsert({
           jobId: job.id,
           sourceMessageId: messageId,
@@ -1186,7 +1250,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         });
         jobRepository.recordProgress(job.id, {
           nextMessageId,
-          failedIncrement: 1,
+          failedIncrement: alreadyFailed ? 0 : 1,
           lastErrorCode: "message_transfer_failed",
           lastErrorMessage: errorMessage,
         });
@@ -1295,10 +1359,11 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             status: "skipped",
             errorReason: "Message not found",
           });
-          markTerminal(messageId);
+          const resolvedFailed = markTerminal(messageId);
           jobRepository.recordProgress(job.id, {
             nextMessageId,
             skippedIncrement: 1,
+            resolvedFailedDecrement: resolvedFailed,
             localSkipsIncrement: 1,
           });
           continue;
@@ -1500,6 +1565,9 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             seenHistoryUpperBound = Math.min(seenHistoryUpperBound, keepBoundary);
           }
         }
+        if (groupedMessagesCache.size > MESSAGE_HISTORY_PAGE_SIZE * 2) {
+          groupedMessagesCache.clear();
+        }
 
         if (pageReachedEnd) {
           if (rangeCursor !== null) {
@@ -1564,12 +1632,27 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
       execution.log("info", "job_control_observed", { status: current?.status ?? "missing" });
       return;
     }
+    if (isTransientTelegramError(error)) {
+      const errorMessage = safeErrorMessage(error);
+      jobRepository.deferForTransientError({
+        jobId: job.id,
+        workerId,
+        errorMessage,
+      });
+      if (error instanceof JobExecutionError && error.code === "operation_timeout") {
+        // Re-throw timeout so the Worker process can exit cleanly and release any stuck GramJS sockets.
+        throw error;
+      }
+      return;
+    }
     throw error;
   } finally {
     try {
       await execution.run("disconnect", () => client.disconnect(), { timeoutMs: 10_000, checkControl: false });
-    } catch {
+    } catch (disconnectError) {
       // Continuing would risk a second execution while the old Telegram connection is still alive.
+      // When the job was already deferred (e.g., transient retry or FloodWait), ensure we do not overwrite its pending status.
+      execution.log("warn", "disconnect_cleanup_failed", { ...systemErrorFields(disconnectError) });
       throw new WorkerCleanupError();
     }
   }

@@ -46,19 +46,29 @@ async function runJob() {
     systemLog("info", "job_released", { workerId, jobId: job.id, status: latestJob?.status ?? "unknown" });
   } catch (error) {
     const errorMessage = safeErrorMessage(error);
-    systemLog("error", "job_failure_handling_started", { workerId, jobId: job.id, ...systemErrorFields(error) });
-    withWorkerDiagnosticStage("failure_write", () => jobRepository.failIfRunningByWorker({
+    const failedByWorker = withWorkerDiagnosticStage("failure_write", () => jobRepository.failIfRunningByWorker({
       jobId: job.id,
       workerId,
       errorMessage,
     }));
+    if (failedByWorker) {
+      systemLog("error", "job_failed", { workerId, jobId: job.id, ...systemErrorFields(error) });
+    } else {
+      const latestJob = jobRepository.getById(job.id);
+      systemLog("warn", "job_exited_after_deferral", {
+        workerId,
+        jobId: job.id,
+        status: latestJob?.status ?? "missing",
+        retryAfter: latestJob?.retry_after ?? null,
+        ...systemErrorFields(error),
+      });
+    }
     heartbeat("idle", null, {
-      phase: "job_failed",
+      phase: failedByWorker ? "job_failed" : "job_deferred",
       jobId: job.id,
       errorName: error instanceof Error ? error.name : "UnknownError",
       hasError: true,
     });
-    systemLog("error", "job_failed", { workerId, jobId: job.id, ...systemErrorFields(error) });
     if (error instanceof WorkerCleanupError || (error instanceof JobExecutionError && error.code === "operation_timeout")) {
       // Promise deadlines cannot cancel GramJS internals. Exit to dispose all outstanding sockets/requests.
       heartbeat("stale", null, { phase: "restarting_after_timeout" });

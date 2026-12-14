@@ -48,6 +48,8 @@ function runCompatibilityMigrations(db: Database.Database) {
   ensureColumn(db, "sync_jobs", "forward_unmapped", "forward_unmapped INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "sync_jobs", "flood_wait_events", "flood_wait_events INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "sync_jobs", "last_send_attempt_at", "last_send_attempt_at TEXT");
+  ensureColumn(db, "sync_jobs", "retry_after", "retry_after TEXT");
+  ensureColumn(db, "sync_jobs", "consecutive_transient_errors", "consecutive_transient_errors INTEGER NOT NULL DEFAULT 0");
 
   db.transaction(() => {
     db.prepare(

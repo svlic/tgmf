@@ -80,7 +80,7 @@ describe("job control API routes", () => {
     });
     expect(await callRoute(resumeRoute.POST, job.id)).toEqual({
       status: 409,
-      body: { ok: false, error: "Only paused jobs can be resumed" },
+      body: { ok: false, error: "Only paused or failed jobs can be resumed" },
     });
 
     const started = await callRoute(startRoute.POST, job.id);
@@ -101,9 +101,29 @@ describe("job control API routes", () => {
     expect(resumed.status).toBe(200);
     expect(resumed.body.data.job.status).toBe("pending");
 
+    repositories.jobRepository.setStatus(job.id, "failed", {
+      last_error_code: "worker_job_failed",
+      last_error_message: "operation_timeout: fetch_album",
+      finished_at: "2026-12-14T00:00:00.000Z",
+    });
+    const resumedFailed = await callRoute(resumeRoute.POST, job.id);
+    expect(resumedFailed.status).toBe(200);
+    expect(resumedFailed.body.data.job).toMatchObject({
+      status: "pending",
+      finished_at: null,
+      last_error_code: null,
+      last_error_message: null,
+      consecutive_transient_errors: 0,
+    });
+
     const cancelled = await callRoute(cancelRoute.POST, job.id);
     expect(cancelled.status).toBe(200);
     expect(cancelled.body.data.job.status).toBe("cancelled");
+
+    expect(await callRoute(resumeRoute.POST, job.id)).toEqual({
+      status: 409,
+      body: { ok: false, error: "Only paused or failed jobs can be resumed" },
+    });
 
     expect(await callRoute(cancelRoute.POST, job.id)).toEqual({
       status: 409,
