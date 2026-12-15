@@ -79,10 +79,6 @@ function parseFloodWait(error: object): FloodWaitInfo | null {
   };
 }
 
-export function getTelegramFloodWaitSeconds(error: unknown): number | null {
-  return getTelegramFloodWaitInfo(error)?.seconds ?? null;
-}
-
 /**
  * Compute cooldown duration in milliseconds with a small buffer so the next request
  * does not land on the exact server-side expiry boundary.

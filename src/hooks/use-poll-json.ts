@@ -1,8 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-
-type JsonEnvelope<T> = { ok: true; data: T } | { ok: false; error: string };
+import { fetchJson } from "@/lib/client-json";
 
 type UsePollJsonOptions<T> = {
   url: string;
@@ -35,14 +34,7 @@ export function usePollJson<T>({
 
     const run = async () => {
       try {
-        const response = await fetch(url, { credentials: "same-origin", cache: "no-store" });
-        const contentType = response.headers.get("content-type") || "";
-
-        if (!contentType.includes("application/json")) {
-          throw new Error(`Unexpected response format (${response.status})`);
-        }
-
-        const body = (await response.json()) as JsonEnvelope<T>;
+        const body = await fetchJson<T>(url, { credentials: "same-origin", cache: "no-store" });
 
         if (!body.ok) {
           setFetchError(body.error);

@@ -11,6 +11,7 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { Field, FieldDescription, FieldLabel, FieldMessage } from "@/components/ui/field";
 import { CSRF_HEADER_NAME } from "@/lib/constants";
+import { fetchJson, type JsonEnvelope } from "@/lib/client-json";
 import { ALLOWED_MEDIA_TYPES } from "@/lib/types";
 import type { SyncJobRow, TelegramLoginState } from "@/lib/types";
 
@@ -20,16 +21,6 @@ type FormState = {
 };
 
 type FeedbackTone = "default" | "error" | "success";
-
-type JsonResult<TData = unknown> =
-  | {
-      ok: true;
-      data: TData;
-    }
-  | {
-      ok: false;
-      error: string;
-    };
 
 function notifyMutated(eventName: string) {
   window.dispatchEvent(new Event(eventName));
@@ -42,8 +33,8 @@ function parseFilterLines(value: FormDataEntryValue | null) {
     .filter((line) => line.length > 0);
 }
 
-async function submitJson<TData = unknown>(url: string, body: unknown, method = "POST"): Promise<JsonResult<TData>> {
-  const response = await fetch(url, {
+async function submitJson<TData = unknown>(url: string, body: unknown, method = "POST"): Promise<JsonEnvelope<TData>> {
+  return fetchJson<TData>(url, {
     method,
     headers: {
       "content-type": "application/json",
@@ -52,15 +43,6 @@ async function submitJson<TData = unknown>(url: string, body: unknown, method = 
     body: JSON.stringify(body),
     credentials: "same-origin",
   });
-
-  const contentType = response.headers.get("content-type") || "";
-  if (!contentType.includes("application/json")) {
-    throw new Error(`Unexpected response format (${response.status})`);
-  }
-
-  const result: JsonResult<TData> = await response.json();
-
-  return result;
 }
 
 function FormFeedback({ state }: { state: FormState }) {
@@ -463,7 +445,7 @@ export function AccountActionButtons({
   async function runAccountAction<TData>(
     action: string,
     loadingMessage: string,
-    request: () => Promise<JsonResult<TData>>,
+    request: () => Promise<JsonEnvelope<TData>>,
     onSuccess: (data: TData) => string,
   ) {
     setPendingAction(action);

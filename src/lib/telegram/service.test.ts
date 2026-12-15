@@ -20,7 +20,6 @@ import {
   computeNextAdaptiveIntervalMs,
   computeRecoveredAdaptiveIntervalMs,
   getTelegramFloodWaitInfo,
-  getTelegramFloodWaitSeconds,
   shouldTriggerAdaptiveRecovery,
 } from "@/lib/telegram/flood-wait";
 import { TELEGRAM_READ_INTERVAL_MS } from "@/lib/constants";
@@ -1498,10 +1497,10 @@ describe("partitionCaptionedAlbumMessages", () => {
   });
 });
 
-describe("getTelegramFloodWaitSeconds", () => {
+describe("getTelegramFloodWaitInfo", () => {
   it("recognizes serialized waits but rejects unrelated, malformed and cyclic errors", () => {
     expect(getTelegramFloodWaitInfo("rpc: slowmode_wait_9")).toEqual({ kind: "slow_mode", seconds: 9 });
-    expect(getTelegramFloodWaitSeconds({ code: "FLOOD_WAIT", seconds: 17 })).toBe(17);
+    expect(getTelegramFloodWaitInfo({ code: "FLOOD_WAIT", seconds: 17 })?.seconds).toBe(17);
     const cyclic = new Error("unrelated");
     cyclic.cause = cyclic;
     for (const error of [cyclic, "NOT_FLOOD_WAIT_30", "FLOOD_WAIT_1.5", { code: 420, seconds: 1e15 }, { seconds: 3 }]) {
@@ -1515,8 +1514,6 @@ describe("getTelegramFloodWaitSeconds", () => {
 
     expect(getTelegramFloodWaitInfo(floodErr)).toEqual({ seconds: 42, kind: "flood_wait" });
     expect(getTelegramFloodWaitInfo(slowErr)).toEqual({ seconds: 15, kind: "slow_mode" });
-    expect(getTelegramFloodWaitSeconds(floodErr)).toBe(42);
-    expect(getTelegramFloodWaitSeconds(slowErr)).toBe(15);
   });
 
   it("returns seconds from error object with errorCode 420 and seconds", () => {
@@ -1525,28 +1522,28 @@ describe("getTelegramFloodWaitSeconds", () => {
       seconds: 120,
       message: "FLOOD_WAIT_120",
     };
-    expect(getTelegramFloodWaitSeconds(err)).toBe(120);
+    expect(getTelegramFloodWaitInfo(err)?.seconds).toBe(120);
   });
 
   it("returns seconds from error message containing FLOOD_WAIT_, FLOOD_PREMIUM_WAIT_, or SLOWMODE_WAIT_ patterns", () => {
-    expect(getTelegramFloodWaitSeconds(new Error("RPCError: FLOOD_WAIT_300: A wait of 300 seconds is required"))).toBe(300);
-    expect(getTelegramFloodWaitSeconds(new Error("FLOOD_PREMIUM_WAIT_25"))).toBe(25);
+    expect(getTelegramFloodWaitInfo(new Error("RPCError: FLOOD_WAIT_300: A wait of 300 seconds is required"))?.seconds).toBe(300);
+    expect(getTelegramFloodWaitInfo(new Error("FLOOD_PREMIUM_WAIT_25"))?.seconds).toBe(25);
     expect(getTelegramFloodWaitInfo(new Error("SLOWMODE_WAIT_60"))).toEqual({ seconds: 60, kind: "slow_mode" });
   });
 
   it("returns seconds from error message containing GramJS wait wording for any RPC", () => {
-    expect(getTelegramFloodWaitSeconds(new Error("A wait of 45 seconds is required (caused by ForwardMessagesRequest)"))).toBe(45);
-    expect(getTelegramFloodWaitSeconds(new Error("A wait of 18 seconds is required (caused by messages.GetHistory)"))).toBe(18);
+    expect(getTelegramFloodWaitInfo(new Error("A wait of 45 seconds is required (caused by ForwardMessagesRequest)"))?.seconds).toBe(45);
+    expect(getTelegramFloodWaitInfo(new Error("A wait of 18 seconds is required (caused by messages.GetHistory)"))?.seconds).toBe(18);
   });
 
   it("returns null for non-flood errors", () => {
     const err = new Error("Some other error");
-    expect(getTelegramFloodWaitSeconds(err)).toBeNull();
+    expect(getTelegramFloodWaitInfo(err)).toBeNull();
   });
 
   it("returns null for null or undefined", () => {
-    expect(getTelegramFloodWaitSeconds(null)).toBeNull();
-    expect(getTelegramFloodWaitSeconds(undefined)).toBeNull();
+    expect(getTelegramFloodWaitInfo(null)).toBeNull();
+    expect(getTelegramFloodWaitInfo(undefined)).toBeNull();
   });
 
   it("caps long FloodWait backoff reasonably and requires sustained clean sends to recover", () => {

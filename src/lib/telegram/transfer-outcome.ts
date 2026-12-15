@@ -1,9 +1,4 @@
-export type ForwardDeliveryRow = {
-  sourceMessageId: number;
-  targetMessageId: number | null;
-};
-
-export type ForwardDeliveryPartition<T = ForwardDeliveryRow> = {
+type ForwardDeliveryPartition<T> = {
   delivered: T[];
   undelivered: T[];
 };
@@ -25,7 +20,7 @@ export function partitionForwardDeliveries<T extends { targetMessageId: number |
   return { delivered, undelivered };
 }
 
-export type CopyDeliveryClassification =
+type CopyDeliveryClassification =
   | { outcome: "sent"; targetMessageId: number }
   | { outcome: "warn"; errorReason: string };
 
