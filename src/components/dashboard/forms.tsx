@@ -10,7 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { Field, FieldDescription, FieldLabel, FieldMessage } from "@/components/ui/field";
-import { CSRF_HEADER_NAME } from "@/lib/constants";
+import { CSRF_HEADER_NAME, DEFAULT_DELAY_SECONDS } from "@/lib/constants";
 import { fetchJson, type JsonEnvelope } from "@/lib/client-json";
 import { ALLOWED_MEDIA_TYPES } from "@/lib/types";
 import type { SyncJobRow, TelegramLoginState } from "@/lib/types";
@@ -186,7 +186,7 @@ export function JobForm({ accounts, job }: { accounts: JobAccountOption[]; job?:
           jobOrder: formData.get("jobOrder") ?? job?.job_order,
           mode: String(formData.get("mode") || "forward"),
           albumStrategy: String(formData.get("albumStrategy") || "full_group"),
-          delaySeconds: Number(formData.get("delaySeconds") || 2),
+          delaySeconds: Number(formData.get("delaySeconds") || DEFAULT_DELAY_SECONDS),
           allowedMediaTypes: formData.getAll("allowedMediaTypes").map(String),
           keywordWhitelist: parseFilterLines(formData.get("keywordWhitelist")),
           keywordBlacklist: parseFilterLines(formData.get("keywordBlacklist")),
@@ -342,7 +342,7 @@ export function JobForm({ accounts, job }: { accounts: JobAccountOption[]; job?:
           </Field>
           <Field>
             <FieldLabel htmlFor="delaySeconds">Delay between messages (seconds)</FieldLabel>
-            <Input id="delaySeconds" name="delaySeconds" type="number" min={0} max={600} defaultValue={job?.delay_seconds ?? 2} placeholder="2" required />
+            <Input id="delaySeconds" name="delaySeconds" type="number" min={0} max={600} defaultValue={job?.delay_seconds ?? DEFAULT_DELAY_SECONDS} placeholder={String(DEFAULT_DELAY_SECONDS)} required />
             <FieldDescription>Throttle sends when the target channel is rate sensitive.</FieldDescription>
           </Field>
         </fieldset>

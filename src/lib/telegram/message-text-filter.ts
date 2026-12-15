@@ -36,6 +36,17 @@ function compileRegexFilters(patterns: string[]) {
   return filters;
 }
 
+function normalizeAlphanumerics(text: string) {
+  return text.replace(/\P{ASCII}/gu, (character) => {
+    const plain = character.normalize("NFKC");
+    return /^[a-zA-Z0-9]$/.test(plain) ? plain : character;
+  });
+}
+
+function normalizeKeyword(keyword: string) {
+  return normalizeAlphanumerics(keyword).toLowerCase();
+}
+
 export function parseMessageTextFilterFromLists(input: {
   keywordWhitelist: string[];
   keywordBlacklist: string[];
@@ -43,8 +54,8 @@ export function parseMessageTextFilterFromLists(input: {
   regexBlacklist: string[];
 }): MessageTextFilter {
   return {
-    keywordWhitelist: input.keywordWhitelist.map((keyword) => keyword.toLowerCase()),
-    keywordBlacklist: input.keywordBlacklist.map((keyword) => keyword.toLowerCase()),
+    keywordWhitelist: input.keywordWhitelist.map(normalizeKeyword),
+    keywordBlacklist: input.keywordBlacklist.map(normalizeKeyword),
     regexWhitelist: compileRegexFilters(input.regexWhitelist),
     regexBlacklist: compileRegexFilters(input.regexBlacklist),
   };
@@ -62,7 +73,7 @@ export function parseMessageTextFilterFromJob(job: SyncJobRow): MessageTextFilte
 function getMessageText(message: TextFilterableMessage) {
   // Clean only the matching copy, including supplementary-plane selectors and tags.
   // Keep ordinary whitespace so separate words and lines do not become one keyword.
-  return (message.message ?? "")
+  return normalizeAlphanumerics(message.message ?? "")
     .replace(/[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}]/gu, (character) =>
       /^[\t\n\v\f\r]$/.test(character) ? character : "",
     )

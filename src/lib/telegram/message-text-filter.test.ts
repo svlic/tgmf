@@ -5,6 +5,26 @@ import {
 } from "@/lib/telegram/message-text-filter";
 
 describe("filterMessagesByTextFilter", () => {
+  it("matches styled letters and digits without rewriting punctuation or the original caption", () => {
+    const caption = "中文：𝟙𝟧𝟽 𝟴𝟬 𝐚 𝒏𝗼 𝟱𝟘𝟎𝟎 𝟓𝒌 𝟙𝟾 𝟣𝟞𝟥 𝟭𝟬𝟚 𝑨 𝟣𝟐 𝟣𝐭𝟹𝐤 𝟡𝗸 🉑";
+    const message = { message: caption };
+    const filter = parseMessageTextFilterFromLists({
+      keywordWhitelist: [], keywordBlacklist: [], regexBlacklist: [],
+      regexWhitelist: ["^中文：157 80 a no 5000 5k 18 163 102 A 12 1t3k 9k 🉑$"],
+    });
+
+    expect(filterMessagesByTextFilter([message], filter).allowed).toEqual([{ message: caption }]);
+  });
+
+  it("matches plain and styled keywords across invisible characters", () => {
+    const filter = parseMessageTextFilterFromLists({
+      keywordWhitelist: [], keywordBlacklist: ["5k", "𝒏𝗼"], regexWhitelist: [], regexBlacklist: [],
+    });
+    const messages = [{ message: "𝟓\u200B𝒌" }, { message: "NO" }, { message: "５ Ｋ" }];
+
+    expect(filterMessagesByTextFilter(messages, filter).allowed).toEqual([{ message: "５ Ｋ" }]);
+  });
+
   it.each([
     "keywordWhitelist",
     "keywordBlacklist",
