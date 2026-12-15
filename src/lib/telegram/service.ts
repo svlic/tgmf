@@ -40,10 +40,6 @@ import {
   shouldAutoContinueJobError,
 } from "@/lib/telegram/transient-errors";
 
-export type StartLoginResult = {
-  loginState: "awaiting_code";
-};
-
 type MessageLike = {
   id?: number;
   groupedId?: unknown | null;
@@ -62,11 +58,6 @@ type ForwardResult = {
   sent: ForwardedMessage[];
   skipped: MessageLike[];
   responseCount: number;
-};
-
-type DocumentLike = {
-  mimeType?: string;
-  attributes?: Api.TypeDocumentAttribute[];
 };
 
 type CopyPhaseDetails = {
@@ -170,7 +161,7 @@ export async function beginPhoneLogin(accountId: string, phoneNumberOverride?: s
       sessionString: session.save(),
     });
     accountRepository.setLoginState(accountId, "awaiting_code", "Verification code requested");
-    return { loginState: "awaiting_code" } satisfies StartLoginResult;
+    return { loginState: "awaiting_code" as const };
   } finally {
     await disposeTelegramClient(client);
   }
@@ -384,14 +375,6 @@ function filterMessagesByAllowedMediaTypes(messages: MessageLike[], allowedMedia
   return { allowed, skipped };
 }
 
-function getDocumentFilename(document: DocumentLike | null) {
-  const filenameAttribute = document?.attributes?.find(
-    (attribute): attribute is Api.DocumentAttributeFilename => getTlClassName(attribute) === "DocumentAttributeFilename",
-  );
-
-  return filenameAttribute?.fileName ?? null;
-}
-
 function filenameHasExtension(filename: string) {
   return /\.[^./\\]+$/.test(filename);
 }
@@ -410,29 +393,14 @@ function assertPathInsideDirectory(filePath: string, directory: string) {
 }
 
 function getExtensionFromMimeType(mimeType: string | undefined) {
-  if (!mimeType) {
-    return null;
-  }
+  if (!mimeType) return null;
+  if (mimeType === "application/pdf") return "pdf";
 
   const [type, subtype] = mimeType.split("/");
-  if (!type || !subtype) {
-    return null;
-  }
-
-  if (type === "video") {
-    return subtype === "quicktime" ? "mov" : subtype;
-  }
-  if (type === "image") {
-    return subtype === "jpeg" ? "jpg" : subtype;
-  }
-  if (type === "audio") {
-    return subtype;
-  }
-  if (mimeType === "application/pdf") {
-    return "pdf";
-  }
-
-  return null;
+  if (!subtype || !["video", "image", "audio"].includes(type)) return null;
+  if (type === "video" && subtype === "quicktime") return "mov";
+  if (type === "image" && subtype === "jpeg") return "jpg";
+  return subtype;
 }
 
 function buildCopiedMediaFilename(message: MessageLike) {
@@ -441,34 +409,27 @@ function buildCopiedMediaFilename(message: MessageLike) {
   }
 
   const document = getDocumentFromMessage(message);
-  const existingName = getDocumentFilename(document);
-  const sanitizedName = existingName ? sanitizeTelegramFilename(existingName) : null;
-  if (sanitizedName) {
-    if (filenameHasExtension(sanitizedName)) {
-      return sanitizedName;
-    }
-
-    const extension = getExtensionFromMimeType(document?.mimeType);
-    return extension ? `${sanitizedName}.${extension}` : sanitizedName;
+  const existingName = document?.attributes?.find(
+    (attribute): attribute is Api.DocumentAttributeFilename => getTlClassName(attribute) === "DocumentAttributeFilename",
+  )?.fileName;
+  const stem = (existingName && sanitizeTelegramFilename(existingName)) || `telegram-media-${message.id}`;
+  if (filenameHasExtension(stem)) {
+    return stem;
   }
 
   const extension = getExtensionFromMimeType(document?.mimeType);
-  return extension ? `telegram-media-${message.id}.${extension}` : `telegram-media-${message.id}`;
-}
-
-function getVideoAttribute(message: MessageLike) {
-  return getDocumentFromMessage(message)?.attributes?.find(
-    (attribute): attribute is Api.DocumentAttributeVideo => getTlClassName(attribute) === "DocumentAttributeVideo",
-  );
+  return extension ? `${stem}.${extension}` : stem;
 }
 
 function supportsVideoStreaming(message: MessageLike) {
-  const videoAttribute = getVideoAttribute(message);
+  const document = getDocumentFromMessage(message);
+  const videoAttribute = document?.attributes?.find(
+    (attribute): attribute is Api.DocumentAttributeVideo => getTlClassName(attribute) === "DocumentAttributeVideo",
+  );
   if (videoAttribute) {
     return videoAttribute.supportsStreaming ?? false;
   }
 
-  const document = getDocumentFromMessage(message);
   return document?.mimeType?.startsWith("video/") ?? false;
 }
 

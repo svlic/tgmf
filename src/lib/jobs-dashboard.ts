@@ -20,14 +20,6 @@ const ACTIVE_JOB_STATUSES: readonly JobStatus[] = ["draft", "pending", "running"
 const QUEUED_JOB_STATUSES: readonly JobStatus[] = ["pending", "paused"];
 const REFRESHING_JOB_STATUSES: readonly JobStatus[] = ["pending", "running"];
 
-function countWhere<T>(items: readonly T[], matches: (item: T) => boolean) {
-  let count = 0;
-  for (const item of items) {
-    if (matches(item)) count += 1;
-  }
-  return count;
-}
-
 function formatRuntime(job: SyncJobRow) {
   if (job.runtime_ms === null) return job.started_at ? "—" : "00:00:00";
   const current = job.run_started_at ? Math.max(0, Date.now() - Date.parse(job.run_started_at)) : 0;
@@ -75,14 +67,14 @@ export function buildJobsOverviewSnapshot(): JobsOverviewSnapshot {
     stats: {
       total: jobs.length,
       active: activeJobs.length,
-      queued: countWhere(jobs, (job) => QUEUED_JOB_STATUSES.includes(job.status)),
-      completed: countWhere(jobs, (job) => job.status === "completed"),
-      failed: countWhere(jobs, (job) => job.status === "failed"),
+      queued: jobs.filter((job) => QUEUED_JOB_STATUSES.includes(job.status)).length,
+      completed: jobs.filter((job) => job.status === "completed").length,
+      failed: jobs.filter((job) => job.status === "failed").length,
     },
     worker,
     worker_is_stale: workerIsStale,
     worker_heartbeat_label: worker ? formatDateTime(worker.heartbeat_at) : "never",
-    ready_accounts: countWhere(accounts, (account) => account.login_state === "ready"),
+    ready_accounts: accounts.filter((account) => account.login_state === "ready").length,
     total_accounts: accounts.length,
     needs_polling: needsPolling,
     active_jobs: activeJobs.map((job) => toJobListItem(job, accountById.get(job.account_id) ?? null)),
