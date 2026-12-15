@@ -6,6 +6,7 @@ import { updateWorkerDiagnostics, withWorkerDiagnosticStage } from "@/lib/worker
 export class JobExecutionError extends Error {
   constructor(readonly code: "control_changed" | "operation_timeout", readonly phase: string) {
     super(`${code}: ${phase}`);
+    this.name = "JobExecutionError";
   }
 }
 
@@ -14,6 +15,7 @@ const OPERATION_IDLE_TIMEOUT_MS = 120_000;
 
 export class JobExecution {
   private lastProgressAt = Date.now();
+  private failedOperation?: { phase: string; sourceMessageId: number | null };
   sourceMessageId: number | null = null;
 
   constructor(
@@ -29,6 +31,10 @@ export class JobExecution {
       workerId: this.workerId, jobId: this.job.id, accountId: this.job.account_id,
       sourceMessageId: this.sourceMessageId, ...fields,
     }));
+  }
+
+  errorFields(error: unknown) {
+    return { sourceMessageId: this.sourceMessageId, ...this.failedOperation, ...systemErrorFields(error) };
   }
 
   assertActive() {
@@ -53,14 +59,17 @@ export class JobExecution {
     timeoutMs?: number;
     interruptible?: boolean;
     checkControl?: boolean;
+    sourceMessageId?: number;
   } = {}): Promise<T> {
+    this.failedOperation = undefined;
+    const context = { phase, sourceMessageId: options.sourceMessageId ?? this.sourceMessageId };
     updateWorkerDiagnostics({ phase, operationStartedAt: new Date().toISOString(), mainStage: "processing" });
     if (options.checkControl !== false) this.assertActive();
     const startedAt = Date.now();
-    this.progress();
+    this.progress(context.sourceMessageId);
     let lastReportAt = startedAt;
     let timer: ReturnType<typeof setInterval> | undefined;
-    this.log("info", "operation_started", { phase });
+    this.log("info", "operation_started", context);
     updateWorkerDiagnostics({ mainStage: "operation", stageStartedAt: new Date().toISOString() });
     try {
       const result = await Promise.race([
@@ -69,7 +78,7 @@ export class JobExecution {
           timer = setInterval(() => {
             const now = Date.now();
             const details = {
-              phase, sourceMessageId: this.sourceMessageId,
+              ...context,
               elapsedMs: now - startedAt, idleMs: now - this.lastProgressAt,
             };
             try {
@@ -93,12 +102,13 @@ export class JobExecution {
           }, 1_000);
         }),
       ]);
-      this.log("info", "operation_completed", { phase, elapsedMs: Date.now() - startedAt });
+      this.log("info", "operation_completed", { ...context, elapsedMs: Date.now() - startedAt });
       return result;
     } catch (error) {
-      this.log("warn", error instanceof JobExecutionError ? error.code : "operation_failed", {
-        phase, elapsedMs: Date.now() - startedAt, ...systemErrorFields(error),
-      });
+      this.failedOperation = context;
+      const fields = this.errorFields(error);
+      const event = error instanceof JobExecutionError ? error.code : fields.kind ? "operation_flood_wait" : "operation_failed";
+      this.log(event === "control_changed" ? "info" : "warn", event, { elapsedMs: Date.now() - startedAt, ...fields });
       throw error;
     } finally {
       clearInterval(timer);

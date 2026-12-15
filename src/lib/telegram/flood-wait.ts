@@ -1,8 +1,8 @@
-import { readErrorNumber, readErrorString } from "@/lib/telegram/error-fields";
+import { errorChain, readErrorNumber, readErrorString } from "@/lib/telegram/error-fields";
 
 const TELEGRAM_FLOOD_WAIT_ERROR_CODE = 420;
 const FLOOD_WAIT_SECONDS_PATTERN =
-  /(?:FLOOD_WAIT_|FLOOD_PREMIUM_WAIT_|FLOOD_TEST_PHONE_WAIT_|SLOWMODE_WAIT_|A wait of )(\d+)/;
+  /\b(?:FLOOD_(?:PREMIUM_|TEST_PHONE_)?WAIT_|SLOWMODE_WAIT_|A wait of )([0-9]+)\b(?!\.\d)/i;
 
 export const FLOOD_WAIT_COOLDOWN_BUFFER_SECONDS = 2;
 export const LONG_FLOOD_WAIT_SECONDS = 600;
@@ -27,6 +27,7 @@ export type FloodWaitInfo = {
 
 function isFloodClassName(name: string): boolean {
   return name === "FloodWaitError"
+    || name === "FloodPremiumWaitError"
     || name === "FloodTestPhoneWaitError"
     || name === "SlowModeWaitError"
     || name === "FloodError";
@@ -37,43 +38,38 @@ function isFloodClassName(name: string): boolean {
  * as well as serialized RPC error messages.
  */
 export function getTelegramFloodWaitInfo(error: unknown): FloodWaitInfo | null {
-  if (typeof error !== "object" || error === null) {
-    return null;
+  for (const cause of errorChain(error)) {
+    const wait = parseFloodWait(cause);
+    if (wait) return wait;
   }
+  return null;
+}
 
+function parseFloodWait(error: object): FloodWaitInfo | null {
   const code = readErrorNumber(error, "code") ?? readErrorNumber(error, "errorCode");
   const errorName = readErrorString(error, "name") || error.constructor?.name || "";
   const errorMessageField = readErrorString(error, "errorMessage");
   const message = error instanceof Error ? error.message : readErrorString(error, "message");
-  const combinedText = `${errorMessageField} ${message}`;
+  const combinedText = `${readErrorString(error, "code")} ${errorMessageField} ${message}`;
 
   const isSlowMode = errorName === "SlowModeWaitError"
-    || combinedText.includes("SLOWMODE_WAIT_")
+    || /\bSLOWMODE_WAIT(?:_\d+)?\b/i.test(combinedText)
     || combinedText.includes("before sending another message in this chat");
   const isFloodError = code === TELEGRAM_FLOOD_WAIT_ERROR_CODE
     || isFloodClassName(errorName)
-    || /FLOOD_(?:PREMIUM_|TEST_PHONE_)?WAIT_|SLOWMODE_WAIT_/.test(combinedText)
-    || /A wait of \d+ seconds is required/.test(combinedText);
+    || /\b(?:FLOOD_(?:PREMIUM_|TEST_PHONE_)?WAIT|SLOWMODE_WAIT)(?:_\d+)?\b/i.test(combinedText)
+    || /\bA wait of \d+ seconds? is required\b/i.test(combinedText);
 
   if (!isFloodError) {
     return null;
   }
 
   const secondsField = readErrorNumber(error, "seconds");
-  if (secondsField !== null && secondsField > 0) {
-    return {
-      seconds: Math.ceil(secondsField),
-      kind: isSlowMode ? "slow_mode" : "flood_wait",
-    };
-  }
-
-  const matchedSeconds = FLOOD_WAIT_SECONDS_PATTERN.exec(combinedText)?.[1];
-  if (!matchedSeconds) {
-    return null;
-  }
-
-  const waitSeconds = Number.parseInt(matchedSeconds, 10);
-  if (!Number.isSafeInteger(waitSeconds) || waitSeconds <= 0) {
+  const waitSeconds = secondsField !== null && secondsField > 0
+    ? Math.ceil(secondsField)
+    : Number(FLOOD_WAIT_SECONDS_PATTERN.exec(combinedText)?.[1]);
+  // Telegram durations are signed 32-bit integers. Reject values that could overflow the cooldown date.
+  if (!Number.isInteger(waitSeconds) || waitSeconds <= 0 || waitSeconds > 0x7fffffff) {
     return null;
   }
 

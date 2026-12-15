@@ -276,6 +276,8 @@ const abandonedJob = `sync_jobs.status = 'running' AND NOT EXISTS (
     AND wh.status = 'running' AND wh.heartbeat_at >= @staleBefore
 )`;
 
+type JobErrorDiagnostics = ReturnType<typeof systemErrorFields> & { phase?: string; sourceMessageId: number | null };
+
 export const jobRepository = {
   list() {
     return getDb().prepare(`SELECT * FROM sync_jobs ORDER BY created_at DESC`).all() as SyncJobRow[];
@@ -520,6 +522,7 @@ export const jobRepository = {
     jobId: string;
     workerId: string;
     errorMessage: string;
+    diagnostics?: JobErrorDiagnostics;
     errorCode?: string;
     maxRetries?: number;
   }): { deferred: boolean; attempts: number; retryAfter: string | null } {
@@ -559,7 +562,8 @@ export const jobRepository = {
           workerId: input.workerId,
           attempts: nextAttempts,
           maxRetries,
-          errorMessage: input.errorMessage,
+          accountId: job.account_id,
+          ...input.diagnostics,
         });
         return { deferred: false, attempts: nextAttempts, retryAfter: null };
       }
@@ -595,7 +599,8 @@ export const jobRepository = {
         maxRetries,
         delayMs,
         retryAfter: formatLogTime(Date.parse(retryAfter)),
-        errorMessage: input.errorMessage,
+        accountId: job.account_id,
+        ...input.diagnostics,
       });
       return { deferred: true, attempts: nextAttempts, retryAfter };
     })();
@@ -606,6 +611,7 @@ export const jobRepository = {
     workerId: string;
     waitSeconds: number;
     errorMessage: string;
+    diagnostics?: JobErrorDiagnostics;
     kind?: FloodWaitKind;
     duringSend: boolean;
   }) {
@@ -678,7 +684,10 @@ export const jobRepository = {
         updatedAt,
       );
       systemLog("warn", "job_flood_wait", {
+        ...input.diagnostics,
         jobId: input.jobId, accountId: input.accountId, workerId: input.workerId,
+        floodWaitEvents: job.flood_wait_events,
+        duringSend: input.duringSend,
         kind: input.kind ?? "flood_wait",
         pacingScope: read ? "read" : "send",
         waitSeconds: input.waitSeconds, cooldownMs, adaptiveIntervalMs,

@@ -231,7 +231,9 @@ describe("processJob album policy", () => {
   it("schedules FloodWait encountered during search before processing messages", async () => {
     const client = {
       connect: async () => undefined, disconnect: async () => undefined,
-      getMessages: async () => { throw new FloodWaitError({ capture: 600 }); },
+      getMessages: async () => {
+        throw new Error("private search phrase", { cause: new FloodWaitError({ capture: 600 }) });
+      },
     };
     vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
     const account = accountRepository.create({ label: "search-wait", phoneNumber: "+10000000073" })!;
@@ -243,7 +245,7 @@ describe("processJob album policy", () => {
     const job = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
     await processJob(job, "test-worker", () => undefined);
     expect(jobRepository.getById(job.id)).toMatchObject({
-      status: "pending", flood_wait_events: 1, processed_messages: 0, send_attempts: 0,
+      status: "pending", flood_wait_events: 1, processed_messages: 0, send_attempts: 0, last_error_message: "FLOOD_WAIT_600",
     });
     expect(Date.parse(accountRepository.getById(account.id)!.flood_wait_until!)).toBeGreaterThan(Date.now());
     expect(accountRepository.getById(account.id)?.pacing_hold_until).toBeNull();
@@ -970,7 +972,17 @@ describe("processJob album policy", () => {
     })!;
 
     const firstRun = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
-    await processJob(firstRun, "test-worker", () => undefined);
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      await processJob(firstRun, "test-worker", () => undefined);
+      const context = { phase: "send_text", sourceMessageId: 11, rpcCode: 420, kind: "flood_wait", waitSeconds: 20 };
+      expect(warning.mock.calls.map(([line]) => JSON.parse(line as string))).toMatchObject([
+        { ...context, event: "operation_flood_wait" },
+        { ...context, event: "job_flood_wait", floodWaitEvents: 1, pacingScope: "send", cooldownMs: 22000 },
+      ]);
+    } finally {
+      warning.mockRestore();
+    }
     // First member (10) succeeded before FloodWait hit member 11.
     expect(jobRepository.getById(created.id)).toMatchObject({
       status: "pending",
@@ -1487,6 +1499,16 @@ describe("partitionCaptionedAlbumMessages", () => {
 });
 
 describe("getTelegramFloodWaitSeconds", () => {
+  it("recognizes serialized waits but rejects unrelated, malformed and cyclic errors", () => {
+    expect(getTelegramFloodWaitInfo("rpc: slowmode_wait_9")).toEqual({ kind: "slow_mode", seconds: 9 });
+    expect(getTelegramFloodWaitSeconds({ code: "FLOOD_WAIT", seconds: 17 })).toBe(17);
+    const cyclic = new Error("unrelated");
+    cyclic.cause = cyclic;
+    for (const error of [cyclic, "NOT_FLOOD_WAIT_30", "FLOOD_WAIT_1.5", { code: 420, seconds: 1e15 }, { seconds: 3 }]) {
+      expect(getTelegramFloodWaitInfo(error)).toBeNull();
+    }
+  });
+
   it("detects real GramJS FloodWaitError and SlowModeWaitError instances (using .code = 420)", () => {
     const floodErr = new FloodWaitError({ capture: 42 });
     const slowErr = new SlowModeWaitError({ capture: 15 });

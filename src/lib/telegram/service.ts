@@ -714,7 +714,7 @@ async function copyMessage(
           });
         },
       }),
-      [], "download_media",
+      [sourceMessageId], "download_media",
     );
     if (typeof downloaded !== "string" || path.resolve(downloaded) !== path.resolve(tempFilePath)) {
       throw new Error(`Failed to download media from message ${sourceMessageId}`);
@@ -760,6 +760,18 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
   let successfulSendStreak = 0;
   let recoveryWindowStartedAt: number | null = null;
   let floodDuringSend = false;
+  function deferFloodWait(error: unknown) {
+    const wait = getTelegramFloodWaitInfo(error);
+    if (!wait) return false;
+    jobRepository.deferForFloodWait({
+      jobId: job.id, accountId: job.account_id, workerId,
+      duringSend: floodDuringSend, waitSeconds: wait.seconds, kind: wait.kind,
+      errorMessage: `${wait.kind === "slow_mode" ? "SLOWMODE_WAIT" : "FLOOD_WAIT"}_${wait.seconds}`,
+      diagnostics: execution.errorFields(error),
+    });
+    return true;
+  }
+
   const telegramAttempt: TelegramAttempt = async (kind, attempt, sourceMessageIds = [], phase = kind) => {
     const maxAttempts = kind === "read" && phase !== "download_media" ? READ_RPC_MAX_RETRIES + 1 : 1;
     for (let attemptNumber = 1; attemptNumber <= maxAttempts; attemptNumber += 1) {
@@ -789,7 +801,10 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             }
           }
           return attempt();
-        }, { interruptible: kind === "read" && phase !== "download_media" });
+        }, {
+          interruptible: kind === "read" && phase !== "download_media",
+          sourceMessageId: sourceMessageIds.length === 1 ? sourceMessageIds[0] : undefined,
+        });
         if (shouldRecordTelegramSuccess(kind)) {
           const completedAt = Date.now();
           successfulSendStreak += 1;
@@ -855,7 +870,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             attempt: attemptNumber,
             maxAttempts,
             retryDelayMs,
-            errorMessage: safeErrorMessage(error),
+            ...systemErrorFields(error),
           });
           await execution.run("rate_limit", () => sleep(retryDelayMs), {
             timeoutMs: retryDelayMs + 10_000,
@@ -1167,6 +1182,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
               }
 
               const copyErrorMessage = safeErrorMessage(copyError);
+              execution.log("warn", "message_failed", { ...execution.errorFields(copyError), sourceMessageId: copyableMessage.id });
               const alreadyFailed = failedSourceIds.has(copyableMessage.id);
               if (!alreadyFailed) {
                 copyFailureCount += 1;
@@ -1194,22 +1210,9 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
           });
         }
         return false;
-      } catch (error) { // no-excuse-ok: catch - Telegram RPC errors are narrowed by getTelegramFloodWaitInfo.
+      } catch (error) {
         if (error instanceof JobExecutionError) throw error;
-        const floodWait = getTelegramFloodWaitInfo(error);
-        if (floodWait !== null) {
-          const errorMessage = safeErrorMessage(error);
-          jobRepository.deferForFloodWait({
-            jobId: job.id,
-            accountId: job.account_id,
-            workerId,
-            waitSeconds: floodWait.seconds,
-            kind: floodWait.kind,
-            duringSend: floodDuringSend,
-            errorMessage,
-          });
-          return true;
-        }
+        if (deferFloodWait(error)) return true;
         if (isTransientTelegramError(error)) {
           // Persist cursor at the interrupted message so reconnect/retry resumes cleanly without skipping it.
           jobRepository.recordProgress(job.id, { nextMessageId: messageId });
@@ -1218,6 +1221,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
 
         flushAlreadyTransferredProgress(nextMessageId);
         const errorMessage = safeErrorMessage(error);
+        execution.log("warn", "message_failed", execution.errorFields(error));
         const alreadyFailed = failedSourceIds.has(messageId);
         if (!alreadyFailed) {
           failedSourceIds.add(messageId);
@@ -1505,15 +1509,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
     });
   } catch (error) {
     // Setup/search can also encounter FloodWait, before entering the message loop.
-    const floodWait = getTelegramFloodWaitInfo(error);
-    if (floodWait !== null) {
-      jobRepository.deferForFloodWait({
-        jobId: job.id, accountId: job.account_id, workerId,
-        duringSend: floodDuringSend,
-        waitSeconds: floodWait.seconds, kind: floodWait.kind, errorMessage: safeErrorMessage(error),
-      });
-      return;
-    }
+    if (deferFloodWait(error)) return;
     if (error instanceof JobExecutionError && error.code === "control_changed") {
       const current = jobRepository.getById(job.id);
       if (current?.status === "running" && current.worker_id === workerId && current.cancel_requested_at) {
@@ -1528,6 +1524,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         jobId: job.id,
         workerId,
         errorMessage,
+        diagnostics: execution.errorFields(error),
       });
       if (error instanceof JobExecutionError && error.code === "operation_timeout") {
         // Re-throw timeout so the Worker process can exit cleanly and release any stuck GramJS sockets.
@@ -1547,6 +1544,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         jobId: job.id,
         workerId,
         errorMessage: "Telegram disconnect timed out; restarting worker to continue",
+        diagnostics: execution.errorFields(disconnectError),
       });
       throw new WorkerCleanupError();
     }

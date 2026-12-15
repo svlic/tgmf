@@ -134,6 +134,8 @@ grep -E '"jobId":"job_替换为实际ID"|"event":"worker_' tgmf-diagnostics.log
 | `job_resume_requested` 后没有 `job_claimed` | 尚未被 Worker 领取；检查容器是否运行、前一个任务是否仍占用 Worker，以及账号是否处于限流冷却 |
 | `operation_waiting` | 每 10 秒报告一次长操作；`phase` 区分 `connect`、`search`、`fetch_messages`、`fetch_album`、`forward`、`download_media`、`upload_media`、`rate_limit`；看 `elapsedMs`、`idleMs` 和 `nextMessageId` |
 | `rate_limit` | 主动限速等待，不等于 Telegram 请求卡住；自适应间隔最高可达 300 秒 |
+| `operation_failed` / `message_failed` | 前者表示一次操作失败，仍可能重试；后者表示消息按失败处理。按 `phase` 和 `sourceMessageId` 定位，结合 `errorName`、`errorCode`、`rpcCode` 和 `rpcMethod` 排查。无法安全提取的字段会省略。 |
+| `operation_flood_wait` | 操作收到限流，`kind` 区分 `flood_wait` 和 `slow_mode`。相册逐条复制时，`sourceMessageId` 指向触发限流的成员。统计任务冷却次数只看 `job_flood_wait` 的累计值 `floodWaitEvents`，避免重复计数。 |
 | `job_flood_wait` | Telegram 明确限流，账号按 `waitSeconds` 加 2 秒冷却至 `floodWaitUntil`。`pacingScope` 标明读取或发送，`adaptiveIntervalMs` 是该类操作的退避间隔。读取间隔至少 1 秒，限流后升至 3–30 秒，冷却结束后每隔至少 30 分钟成功读取时才缩短 10%；发送成功不会加快读取。 |
 | `copy_progress` | 媒体下载／上传进度，可区分大文件慢与完全没有进展 |
 | `operation_timeout` | 网络操作连续 120 秒无进展，或断开连接超过 10 秒；停止本次执行，避免永久占用 Worker |
