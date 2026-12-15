@@ -12,7 +12,6 @@ import {
 } from "@/lib/telegram/album-policy";
 import {
   ADAPTIVE_FLOOD_BACKOFF_MAX_MS,
-  ADAPTIVE_READ_BACKOFF_MAX_MS,
   ADAPTIVE_RECOVERY_MIN_SENDS,
   ADAPTIVE_RECOVERY_SUCCESS_STREAK,
   ADAPTIVE_RECOVERY_WINDOW_MS,
@@ -248,6 +247,51 @@ describe("processJob album policy", () => {
     });
     expect(Date.parse(accountRepository.getById(account.id)!.flood_wait_until!)).toBeGreaterThan(Date.now());
     expect(accountRepository.getById(account.id)?.pacing_hold_until).toBeNull();
+  });
+
+  it("keeps GetHistory backoff across clean sends and escalates repeated short waits", async () => {
+    vi.useFakeTimers();
+    try {
+      const account = accountRepository.create({ label: "history", phoneNumber: "+10000000079" })!;
+      const job = jobRepository.create({
+        accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+        startMessageId: 1, endMessageId: 201, mode: "forward", jobOrder: "asc",
+        albumStrategy: "captioned_only", delaySeconds: 0, keywordWhitelist: ["keep"],
+      })!;
+      const reads: number[] = [];
+      const sends: number[] = [];
+      const client = {
+        connect: async () => undefined, disconnect: async () => undefined,
+        getMessages: async () => {
+          reads.push(Date.now());
+          if (reads.length === 1 || reads.length === 3) throw new FloodWaitError({ capture: reads.length === 1 ? 23 : 8 });
+          const start = reads.length === 2 ? 1 : 101;
+          return reads.length === 5 ? [] : Array.from({ length: 100 }, (_, i) =>
+            Object.assign(Object.create(Api.Message.prototype), { id: start + i, message: i < 10 ? "keep" : "skip" }));
+        },
+        forwardMessages: async (_peer: string, options: { messages: number[] }) => {
+          sends.push(Date.now());
+          return options.messages.map((id) => ({ id: id + 500 }));
+        },
+      };
+      vi.mocked(createTelegramClient).mockResolvedValue({ client } as unknown as Awaited<ReturnType<typeof createTelegramClient>>);
+      const run = () => processJob(jobRepository.setStatus(job.id, "running", { worker_id: "worker" })!, "worker", () => undefined);
+      await run();
+      await vi.advanceTimersByTimeAsync(25_000);
+      const second = run();
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(reads[2] - reads[1]).toBe(3_000);
+      await second;
+      await vi.advanceTimersByTimeAsync(10_000);
+      const third = run();
+      await vi.advanceTimersByTimeAsync(4_500);
+      await third;
+      expect(reads[4] - reads[3]).toBe(4_500);
+      expect(sends).toEqual([...Array(10).fill(reads[1]), ...Array(10).fill(reads[3])]);
+      expect(jobRepository.getById(job.id)).toMatchObject({ status: "completed", flood_wait_events: 2 });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("allows a pacing wait longer than the network deadline", async () => {
@@ -673,11 +717,13 @@ describe("processJob album policy", () => {
     expect(transferRecordRepository.countForJob(job.id)).toBe(6);
   });
 
-  it("handles albums crossing a 100-message history page boundary without dropping members", async () => {
-    // 100 messages on page 1 (ids 1..100), where ids 99..102 belong to one album straddling the page edge.
+  it.each(["asc", "desc"] as const)("shares the next history page across boundary albums in %s order", async (jobOrder) => {
+    const first = jobOrder === "asc" ? 99 : 4;
     const messages = Array.from({ length: 105 }, (_, index) => {
       const id = index + 1;
-      const groupedId = id >= 99 && id <= 102 ? "straddle" : undefined;
+      const position = jobOrder === "asc" ? id : 106 - id;
+      const groupedId = position >= 99 && position <= 102 ? "straddle"
+        : position >= 91 && position <= 98 ? `pair-${Math.floor((position - 91) / 2)}` : undefined;
       return Object.assign(Object.create(Api.Message.prototype), {
         id,
         groupedId,
@@ -709,17 +755,16 @@ describe("processJob album policy", () => {
     const account = accountRepository.create({ label: "page-edge-album", phoneNumber: "+1000000093" })!;
     const created = jobRepository.create({
       accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
-      startMessageId: 1, endMessageId: 105, mode: "forward", jobOrder: "asc",
+      startMessageId: 1, endMessageId: 105, mode: "forward", jobOrder,
       albumStrategy: "full_group", delaySeconds: 0,
     })!;
     const job = jobRepository.setStatus(created.id, "running", { worker_id: "test-worker" })!;
     await processJob(job, "test-worker", () => undefined);
 
-    expect(deliveries).toContainEqual([99, 100, 101, 102]);
-    // 105 messages = 98 standalone + 1 four-member album + 3 standalone = 102 forward calls.
-    expect(deliveries).toHaveLength(102);
-    // 2 history pages + 1 boundary album fetch for the straddling group = 3 reads total.
-    expect(getMessageCalls).toHaveLength(3);
+    expect(deliveries).toContainEqual([first, first + 1, first + 2, first + 3]);
+    expect(deliveries.filter((batch) => batch.length === 2)).toHaveLength(4);
+    expect(deliveries.flat().sort((a, b) => a - b)).toEqual(messages.map(({ id }) => id));
+    expect(getMessageCalls.map(({ limit }) => limit)).toEqual([100, 100]);
     expect(jobRepository.getById(job.id)).toMatchObject({
       status: "completed",
       total_messages: 105,
@@ -1011,7 +1056,7 @@ describe("processJob album policy", () => {
     }
   });
 
-  it("defers a fetch_album timeout to pending with backoff and resumes cleanly without duplicating prior sends", async () => {
+  it("resumes a timed-out history page from the pending album without duplicating prior sends", async () => {
     vi.useFakeTimers();
     try {
       const messages = [
@@ -1028,19 +1073,14 @@ describe("processJob album policy", () => {
         connect: async () => undefined,
         disconnect: async () => undefined,
         getMessages: async (_peer: string, options: { limit?: number; minId?: number }) => {
-          if (options.limit === 25) {
-            albumFetchAttempts += 1;
-            if (albumFetchAttempts === 1) {
-              return new Promise<never>(() => undefined);
-            }
-            return albumMembers;
-          }
-          // Return 100 items on first history page so boundary album at ID 110 triggers fetch_album.
+          // The album at ID 110 needs the second history page.
           if ((options.minId ?? 0) < 10) {
             return Array.from({ length: 99 }, (_, index) =>
               Object.assign(Object.create(Api.Message.prototype), { id: 10 + index, message: `m${10 + index}` }) as Api.Message,
             ).concat([messages[1]]);
           }
+          albumFetchAttempts += 1;
+          if (albumFetchAttempts === 1) return new Promise<never>(() => undefined);
           return albumMembers;
         },
         forwardMessages: async (_peer: string, options: { messages: number[] }) => {
@@ -1058,12 +1098,12 @@ describe("processJob album policy", () => {
 
       const firstRun = jobRepository.setStatus(created.id, "running", { worker_id: "worker-a" })!;
       const firstPromise = expect(processJob(firstRun, "worker-a", () => undefined))
-        .rejects.toMatchObject({ code: "operation_timeout", phase: "fetch_album" });
-      await vi.advanceTimersByTimeAsync(120_000);
+        .rejects.toMatchObject({ code: "operation_timeout", phase: "fetch_messages" });
+      await vi.advanceTimersByTimeAsync(121_000);
       await firstPromise;
 
       // Worker failIfRunningByWorker is a no-op because processJob already deferred the job to pending.
-      expect(jobRepository.failIfRunningByWorker({ jobId: created.id, workerId: "worker-a", errorMessage: "operation_timeout: fetch_album" })).toBe(false);
+      expect(jobRepository.failIfRunningByWorker({ jobId: created.id, workerId: "worker-a", errorMessage: "operation_timeout: fetch_messages" })).toBe(false);
       const deferred = jobRepository.getById(created.id)!;
       expect(deferred).toMatchObject({
         status: "pending",
@@ -1307,12 +1347,11 @@ describe("processJob album policy", () => {
 });
 
 describe("resolveTelegramAttemptIntervalMs", () => {
-  it("uses a lighter pacing floor for reads while preserving configured send delay and bounded read backoff", () => {
+  it("applies the full read interval independently of the configured send delay", () => {
     expect(resolveTelegramAttemptIntervalMs("read", 5_000, 0)).toBe(TELEGRAM_READ_INTERVAL_MS);
-    expect(resolveTelegramAttemptIntervalMs("read", 100, 0)).toBe(100);
-    expect(resolveTelegramAttemptIntervalMs("read", 0, 0)).toBe(0);
-    expect(resolveTelegramAttemptIntervalMs("read", 5_000, 4_000)).toBe(1_000);
-    expect(resolveTelegramAttemptIntervalMs("read", 5_000, 120_000)).toBe(ADAPTIVE_READ_BACKOFF_MAX_MS);
+    expect(resolveTelegramAttemptIntervalMs("read", 0, 0)).toBe(1_000);
+    expect(resolveTelegramAttemptIntervalMs("read", 5_000, 4_000)).toBe(4_000);
+    expect(resolveTelegramAttemptIntervalMs("read", 0, 10_000)).toBe(10_000);
     expect(resolveTelegramAttemptIntervalMs("forward", 5_000, 0)).toBe(5_000);
     expect(resolveTelegramAttemptIntervalMs("send", 5_000, 8_000)).toBe(8_000);
   });

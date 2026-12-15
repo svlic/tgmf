@@ -2,6 +2,7 @@ import { getDb } from "@/lib/db/client";
 import {
   DEFAULT_DELAY_SECONDS,
   LOGIN_WINDOW_MINUTES,
+  TELEGRAM_READ_INTERVAL_MS,
   WORKER_HEARTBEAT_STALE_MS,
 } from "@/lib/constants";
 import { encryptString, decryptString } from "@/lib/crypto";
@@ -25,6 +26,7 @@ import {
   computeRecoveredAdaptiveIntervalMs,
   LONG_FLOOD_PACING_HOLD_MS,
   LONG_FLOOD_WAIT_SECONDS,
+  READ_RECOVERY_WINDOW_MS,
   type FloodWaitKind,
 } from "@/lib/telegram/flood-wait";
 import {
@@ -88,6 +90,21 @@ export const accountRepository = {
   getById(id: string) {
     return (
       (getDb().prepare(`SELECT * FROM telegram_accounts WHERE id = ?`).get(id) as TelegramAccountRow | undefined) ?? null
+    );
+  },
+  recordReadSuccess(account: TelegramAccountRow) {
+    const now = new Date();
+    if (!account.read_recovery_at || account.read_recovery_at > now.toISOString()) return;
+
+    const next = Math.round(account.read_interval_ms * 0.9);
+    const recovered = next <= TELEGRAM_READ_INTERVAL_MS;
+    getDb().prepare(
+      `UPDATE telegram_accounts SET read_interval_ms = ?, read_recovery_at = ?, updated_at = ?
+       WHERE id = ? AND read_recovery_at = ?`,
+    ).run(
+      recovered ? 0 : next,
+      recovered ? null : new Date(now.getTime() + READ_RECOVERY_WINDOW_MS).toISOString(),
+      now.toISOString(), account.id, account.read_recovery_at,
     );
   },
   recordTelegramSuccess(id: string, configuredIntervalMs: number) {
@@ -590,7 +607,7 @@ export const jobRepository = {
     waitSeconds: number;
     errorMessage: string;
     kind?: FloodWaitKind;
-    duringSend?: boolean;
+    duringSend: boolean;
   }) {
     const now = new Date();
     const updatedAt = now.toISOString();
@@ -615,14 +632,17 @@ export const jobRepository = {
       if (!job) {
         throw new Error("Job not found");
       }
-      const configuredIntervalMs = job.delay_seconds * 1_000;
+      const read = !input.duringSend && input.kind !== "slow_mode";
       const adaptiveIntervalMs = computeNextAdaptiveIntervalMs({
-        currentAdaptiveMs: account.adaptive_interval_ms,
-        configuredIntervalMs,
+        currentAdaptiveMs: read ? account.read_interval_ms : account.adaptive_interval_ms,
+        configuredIntervalMs: read ? TELEGRAM_READ_INTERVAL_MS : job.delay_seconds * 1_000,
         waitSeconds: input.waitSeconds,
         kind: input.kind,
       });
       // The scheduler may resume immediately after cooldown. Only acceleration is held.
+      const readRecoveryAt = read
+        ? new Date(now.getTime() + cooldownMs + READ_RECOVERY_WINDOW_MS).toISOString()
+        : account.read_recovery_at;
       const holdPacing = input.duringSend && input.kind !== "slow_mode" && input.waitSeconds >= LONG_FLOOD_WAIT_SECONDS;
       const pacingHoldUntil = holdPacing
         ? new Date(now.getTime() + cooldownMs + LONG_FLOOD_PACING_HOLD_MS).toISOString()
@@ -635,9 +655,16 @@ export const jobRepository = {
              END,
              pacing_hold_until = ?,
              adaptive_interval_ms = ?,
+             read_interval_ms = ?,
+             read_recovery_at = ?,
              updated_at = ?
          WHERE id = ?`,
-      ).run(floodWaitUntil, floodWaitUntil, pacingHoldUntil, adaptiveIntervalMs, updatedAt, input.accountId);
+      ).run(
+        floodWaitUntil, floodWaitUntil, pacingHoldUntil,
+        read ? account.adaptive_interval_ms : adaptiveIntervalMs,
+        read ? adaptiveIntervalMs : account.read_interval_ms,
+        readRecoveryAt, updatedAt, input.accountId,
+      );
       getDb().prepare(
         `INSERT INTO job_events (
           id, job_id, event_type, status, details, wait_seconds, adaptive_interval_ms, created_at
@@ -653,6 +680,7 @@ export const jobRepository = {
       systemLog("warn", "job_flood_wait", {
         jobId: input.jobId, accountId: input.accountId, workerId: input.workerId,
         kind: input.kind ?? "flood_wait",
+        pacingScope: read ? "read" : "send",
         waitSeconds: input.waitSeconds, cooldownMs, adaptiveIntervalMs,
         floodWaitUntil: formatLogTime(Date.parse(floodWaitUntil)),
         pacingHoldUntil: pacingHoldUntil ? formatLogTime(Date.parse(pacingHoldUntil)) : null,

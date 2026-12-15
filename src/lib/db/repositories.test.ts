@@ -178,6 +178,7 @@ describe("account-scoped Telegram flood waits", () => {
       jobId: coolingJob.id,
       accountId: coolingAccount.id,
       workerId: "worker_flooded",
+      duringSend: true,
       waitSeconds: 60,
       errorMessage: "FLOOD_WAIT_60",
     });
@@ -255,7 +256,36 @@ describe("account-scoped Telegram flood waits", () => {
     }
   });
 
-  it("backs off smoothly without exploding on huge waits and recovers gradually toward zero", () => {
+  it("recovers read pacing only after cooldown plus each clean half hour", () => {
+    vi.useFakeTimers();
+    try {
+      const { account, job } = createReadyAccountAndJob("read-wait", "+10000000029");
+      jobRepository.setStatus(job.id, "running", { worker_id: "worker" });
+      jobRepository.deferForFloodWait({
+        jobId: job.id, accountId: account.id, workerId: "worker", waitSeconds: 4,
+        duringSend: false, errorMessage: "FLOOD_WAIT_4",
+      });
+      const current = () => accountRepository.getById(account.id)!;
+      expect(current()).toMatchObject({ read_interval_ms: 3_000, adaptive_interval_ms: 0 });
+      expect(jobEventRepository.listLatestForJob(job.id, 1)[0].adaptive_interval_ms).toBe(3_000);
+      vi.advanceTimersByTime(1_805_999);
+      accountRepository.recordReadSuccess(current());
+      expect(current().read_interval_ms).toBe(3_000);
+      vi.advanceTimersByTime(1);
+      accountRepository.recordReadSuccess(current());
+      accountRepository.recordReadSuccess(current());
+      expect(current().read_interval_ms).toBe(2_700);
+      vi.advanceTimersByTime(1_800_000);
+      accountRepository.recordReadSuccess(current());
+      expect(current().read_interval_ms).toBe(2_430);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("backs off smoothly without exploding on huge waits and recovers gradually toward zero", ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
     // Given
     const { account, job } = createReadyAccountAndJob("adaptive", "+10000000017");
     jobRepository.setStatus(job.id, "running", { worker_id: "adaptive_worker" });
@@ -263,6 +293,7 @@ describe("account-scoped Telegram flood waits", () => {
       jobId: job.id,
       accountId: account.id,
       workerId: "adaptive_worker",
+      duringSend: true,
       waitSeconds: 30,
       errorMessage: "FLOOD_WAIT_30",
     });
@@ -274,6 +305,7 @@ describe("account-scoped Telegram flood waits", () => {
       jobId: job.id,
       accountId: account.id,
       workerId: "adaptive_worker",
+      duringSend: true,
       waitSeconds: 60,
       errorMessage: "FLOOD_WAIT_60",
     });
@@ -284,11 +316,13 @@ describe("account-scoped Telegram flood waits", () => {
       jobId: job.id,
       accountId: account.id,
       workerId: "adaptive_worker",
+      duringSend: true,
       waitSeconds: 2911,
       errorMessage: "FLOOD_WAIT_2911",
     });
     expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(10_000);
 
+    vi.advanceTimersByTime(2_913_000 + 1_800_000);
     accountRepository.recordTelegramSuccess(account.id, 2_000);
     expect(accountRepository.getById(account.id)?.adaptive_interval_ms).toBe(8_000);
 
@@ -321,6 +355,7 @@ describe("account-scoped Telegram flood waits", () => {
       jobId: job.id,
       accountId: account.id,
       workerId: "zero_worker",
+      duringSend: true,
       waitSeconds: 10,
       errorMessage: "FLOOD_WAIT_10",
     });
@@ -342,6 +377,7 @@ describe("account-scoped Telegram flood waits", () => {
       jobId: job.id,
       accountId: account.id,
       workerId: "slow_worker",
+      duringSend: true,
       waitSeconds: 30,
       kind: "slow_mode",
       errorMessage: "SLOWMODE_WAIT_30",
@@ -365,6 +401,7 @@ describe("account-scoped Telegram flood waits", () => {
       jobId: job.id,
       accountId: account.id,
       workerId: "stale_worker",
+      duringSend: true,
       waitSeconds: 60,
       errorMessage: "FLOOD_WAIT_60",
     });
@@ -390,6 +427,7 @@ describe("account-scoped Telegram flood waits", () => {
       jobId: job.id,
       accountId: otherAccount.id,
       workerId: "worker_owner",
+      duringSend: true,
       waitSeconds: 60,
       errorMessage: "FLOOD_WAIT_60",
     });

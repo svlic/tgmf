@@ -28,7 +28,6 @@ import {
 } from "@/lib/telegram/transfer-outcome";
 import { TELEGRAM_READ_INTERVAL_MS } from "@/lib/constants";
 import {
-  ADAPTIVE_READ_BACKOFF_MAX_MS,
   getTelegramFloodWaitInfo,
   shouldTriggerAdaptiveRecovery,
 } from "@/lib/telegram/flood-wait";
@@ -92,12 +91,7 @@ export function resolveTelegramAttemptIntervalMs(
   configuredSendIntervalMs: number,
   adaptiveIntervalMs: number,
 ): number {
-  if (kind === "read") {
-    const readFloorMs = configuredSendIntervalMs > 0 ? Math.min(TELEGRAM_READ_INTERVAL_MS, configuredSendIntervalMs) : 0;
-    const boundedReadAdaptiveMs = Math.min(Math.round(Math.max(0, adaptiveIntervalMs) * 0.25), ADAPTIVE_READ_BACKOFF_MAX_MS);
-    return Math.max(readFloorMs, boundedReadAdaptiveMs);
-  }
-  return Math.max(configuredSendIntervalMs, adaptiveIntervalMs);
+  return Math.max(kind === "read" ? TELEGRAM_READ_INTERVAL_MS : configuredSendIntervalMs, adaptiveIntervalMs);
 }
 
 const accountSendLimiter = new AccountSendLimiter(() => Date.now(), sleep);
@@ -520,50 +514,6 @@ function normalizeFetchedMessages(fetched: unknown): MessageLike[] {
   return fetched ? [fetched as MessageLike] : [];
 }
 
-function resolveCachedAlbumMessages(
-  job: SyncJobRow,
-  sourceMessage: MessageLike,
-  messagesById: ReadonlyMap<number, MessageLike>,
-  knownCompleteLowerBound: number | null,
-  knownCompleteUpperBound: number | null,
-  hasFullOutsideLowerMargin: boolean,
-  hasFullOutsideUpperMargin: boolean,
-): MessageLike[] | null {
-  const groupedId = getGroupedIdKey(sourceMessage);
-  const sourceMessageId = sourceMessage.id;
-  if (!groupedId || typeof sourceMessageId !== "number") {
-    return [sourceMessage];
-  }
-  if (knownCompleteLowerBound === null || knownCompleteUpperBound === null) {
-    return null;
-  }
-
-  const requiredLowerBound = Math.max(1, sourceMessageId - ALBUM_NEARBY_RADIUS);
-  const requiredUpperBound = sourceMessageId + ALBUM_NEARBY_RADIUS;
-  const lowerCovered = knownCompleteLowerBound <= requiredLowerBound
-    || (hasFullOutsideLowerMargin && requiredLowerBound < job.start_message_id);
-  const upperCovered = knownCompleteUpperBound >= requiredUpperBound
-    || (hasFullOutsideUpperMargin && requiredUpperBound > job.end_message_id);
-  if (!lowerCovered || !upperCovered) {
-    return null;
-  }
-
-  const members: MessageLike[] = [];
-  for (const message of messagesById.values()) {
-    if (
-      typeof message.id === "number"
-      && message.id >= requiredLowerBound
-      && message.id <= requiredUpperBound
-      && getGroupedIdKey(message) === groupedId
-      && (job.album_strategy === "full_group" || isMessageInJobRange(message, job))
-    ) {
-      members.push(message);
-    }
-  }
-
-  return members.length > 0 ? sortMessagesById(members) : [sourceMessage];
-}
-
 function countGapIds(
   fromId: number,
   toId: number,
@@ -817,10 +767,10 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
       const minimumIntervalMs = resolveTelegramAttemptIntervalMs(
         kind,
         configuredIntervalMs,
-        account?.adaptive_interval_ms ?? 0,
+        (kind === "read" ? account?.read_interval_ms : account?.adaptive_interval_ms) ?? 0,
       );
       const limiter = kind === "read" ? accountReadLimiter : accountSendLimiter;
-      // Only one job executes in this Worker. Keep pacing separate from the network deadline.
+      // Keep pacing separate from the network deadline.
       await execution.run("rate_limit", () => limiter.run(job.account_id, minimumIntervalMs, async () => undefined), {
         timeoutMs: minimumIntervalMs + 10_000,
       });
@@ -854,6 +804,8 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
             recoveryWindowStartedAt = null;
             accountRepository.recordTelegramSuccess(job.account_id, configuredIntervalMs);
           }
+        } else if (account?.read_recovery_at) {
+          accountRepository.recordReadSuccess(account);
         }
         return result;
       } catch (error) {
@@ -1072,26 +1024,19 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         });
         transferRecordRepository.upsertMany(filterSkipRecords);
 
-        if (job.mode === "copy") {
-          if (filterSkippedMessages.some(({ message }) => message.id === messageId)) {
-            jobRepository.recordProgress(job.id, {
-              nextMessageId,
-              skippedIncrement: skippedByAlbumPolicy + (messagesToForward.length === 0 ? skippedByFilters : 0),
-              resolvedFailedDecrement: resolvedFailedCount,
-              localSkipsIncrement: skippedByAlbumPolicy + (messagesToForward.length === 0 ? skippedByFilters : 0),
-            });
-            return false;
-          }
-        } else {
-          if (messagesToForward.length === 0) {
-            jobRepository.recordProgress(job.id, {
-              nextMessageId,
-              skippedIncrement: skippedByAlbumPolicy + skippedByFilters,
-              resolvedFailedDecrement: resolvedFailedCount,
-              localSkipsIncrement: skippedByAlbumPolicy + skippedByFilters,
-            });
-            return false;
-          }
+        const allFiltered = messagesToForward.length === 0;
+        const shouldSkip = job.mode === "copy"
+          ? filterSkippedMessages.some(({ message }) => message.id === messageId)
+          : allFiltered;
+        if (shouldSkip) {
+          const skipped = skippedByAlbumPolicy + (allFiltered ? skippedByFilters : 0);
+          jobRepository.recordProgress(job.id, {
+            nextMessageId,
+            skippedIncrement: skipped,
+            resolvedFailedDecrement: resolvedFailedCount,
+            localSkipsIncrement: skipped,
+          });
+          return false;
         }
 
         if (job.mode === "forward") {
@@ -1435,24 +1380,19 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         jobRepository.recordProgress(job.id, { nextMessageId: rangeCursor });
       }
 
-      // Range jobs page existing messages via GetHistory so large deleted-ID gaps cost one read
-      // instead of probing every missing ID in chunks, and albums fully covered by the page avoid extra RPCs.
+      // Fetch each page once. The processing cursor can lag behind the read cursor
+      // until the next page supplies the rest of an album at the boundary.
       const albumBoundaryMargin = job.album_strategy === "full_group" ? ALBUM_NEARBY_RADIUS : 0;
       const seenHistoryMessagesById = new Map<number, MessageLike & { id: number }>();
-      let seenHistoryLowerBound: number | null = null;
-      let seenHistoryUpperBound: number | null = null;
+      let requestLowerBound = Math.max(1, job.start_message_id - albumBoundaryMargin);
+      let requestUpperBound = job.end_message_id + albumBoundaryMargin;
+      if (rangeCursor !== null) {
+        if (ascending) requestLowerBound = Math.max(requestLowerBound, rangeCursor - ALBUM_NEARBY_RADIUS);
+        else requestUpperBound = Math.min(requestUpperBound, rangeCursor + ALBUM_NEARBY_RADIUS);
+      }
       while (rangeCursor !== null) {
         execution.sourceMessageId = rangeCursor;
         assertActiveThrottled(true);
-
-        const isFirstAscPage = ascending && rangeCursor === job.start_message_id;
-        const isFirstDescPage = !ascending && rangeCursor === job.end_message_id;
-        const requestLowerBound = ascending
-          ? Math.max(1, rangeCursor - (isFirstAscPage ? albumBoundaryMargin : 0))
-          : Math.max(1, job.start_message_id - albumBoundaryMargin);
-        const requestUpperBound = ascending
-          ? job.end_message_id + albumBoundaryMargin
-          : rangeCursor + (isFirstDescPage ? albumBoundaryMargin : 0);
 
         const fetched = await telegramAttempt("read", () =>
           client.getMessages(job.source_channel_ref, {
@@ -1470,93 +1410,35 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
         const rawInRequestWindow = rawPageMessages.filter(
           (candidate) => candidate.id >= requestLowerBound && candidate.id <= requestUpperBound,
         );
-        const pageReachedEnd = rawInRequestWindow.length < MESSAGE_HISTORY_PAGE_SIZE;
-
+        let edge = ascending ? requestLowerBound : requestUpperBound;
         for (const candidate of rawInRequestWindow) {
           seenHistoryMessagesById.set(candidate.id, candidate);
+          edge = ascending ? Math.max(edge, candidate.id) : Math.min(edge, candidate.id);
         }
+        const pageReachedEnd = rawInRequestWindow.length < MESSAGE_HISTORY_PAGE_SIZE
+          || edge === (ascending ? requestUpperBound : requestLowerBound);
+        if (ascending) requestLowerBound = edge + 1;
+        else requestUpperBound = edge - 1;
 
-        const rawSorted = [...rawInRequestWindow].sort((left, right) =>
+        const historyWindow = [...seenHistoryMessagesById.values()].sort((left, right) =>
           ascending ? left.id - right.id : right.id - left.id,
         );
-        const pageCoveredLowerBound = ascending
-          ? requestLowerBound
-          : pageReachedEnd
-            ? requestLowerBound
-            : (rawSorted[rawSorted.length - 1]?.id ?? requestLowerBound);
-        const pageCoveredUpperBound = ascending
-          ? pageReachedEnd
-            ? requestUpperBound
-            : (rawSorted[rawSorted.length - 1]?.id ?? requestUpperBound)
-          : requestUpperBound;
+        for (const sourceMessage of historyWindow) {
+          if (rangeCursor === null) break;
+          if (!isMessageInJobRange(sourceMessage, job)) continue;
+          if (ascending ? sourceMessage.id < rangeCursor : sourceMessage.id > rangeCursor) continue;
+          const groupedId = getGroupedIdKey(sourceMessage);
+          if (groupedId && !pageReachedEnd && Math.abs(edge - sourceMessage.id) < ALBUM_NEARBY_RADIUS) break;
 
-        if (seenHistoryLowerBound === null || seenHistoryUpperBound === null) {
-          seenHistoryLowerBound = pageCoveredLowerBound;
-          seenHistoryUpperBound = pageCoveredUpperBound;
-        } else if (
-          pageCoveredLowerBound <= seenHistoryUpperBound + 1
-          && pageCoveredUpperBound >= seenHistoryLowerBound - 1
-        ) {
-          seenHistoryLowerBound = Math.min(seenHistoryLowerBound, pageCoveredLowerBound);
-          seenHistoryUpperBound = Math.max(seenHistoryUpperBound, pageCoveredUpperBound);
-        } else {
-          seenHistoryLowerBound = pageCoveredLowerBound;
-          seenHistoryUpperBound = pageCoveredUpperBound;
-        }
-
-        const pageMessagesById = new Map<number, MessageLike & { id: number }>();
-        for (const candidate of rawInRequestWindow) {
-          if (candidate.id < job.start_message_id || candidate.id > job.end_message_id) {
-            continue;
-          }
-          if (ascending && candidate.id < rangeCursor) {
-            continue;
-          }
-          if (!ascending && candidate.id > rangeCursor) {
-            continue;
-          }
-          pageMessagesById.set(candidate.id, candidate);
-        }
-
-        const pageMessages = [...pageMessagesById.values()].sort((left, right) =>
-          ascending ? left.id - right.id : right.id - left.id,
-        );
-
-        if (pageMessages.length === 0) {
-          const remainingMissingCount = ascending
-            ? countGapIds(rangeCursor, job.end_message_id, terminalSourceIds)
-            : countGapIds(job.start_message_id, rangeCursor, terminalSourceIds);
-          if (remainingMissingCount > 0) {
+          const gapFrom = ascending ? rangeCursor : sourceMessage.id + 1;
+          const gapTo = ascending ? sourceMessage.id - 1 : rangeCursor;
+          const missingGapCount = countGapIds(gapFrom, gapTo, terminalSourceIds);
+          if (missingGapCount > 0) {
             jobRepository.recordProgress(job.id, {
-              nextMessageId: null,
-              skippedIncrement: remainingMissingCount,
-              localSkipsIncrement: remainingMissingCount,
+              nextMessageId: sourceMessage.id,
+              skippedIncrement: missingGapCount,
+              localSkipsIncrement: missingGapCount,
             });
-          } else {
-            jobRepository.recordProgress(job.id, { nextMessageId: null });
-          }
-          break;
-        }
-
-        const firstIdInPage = pageMessages[0].id;
-        const lastIdInPage = pageMessages[pageMessages.length - 1].id;
-        const hasFullOutsideLowerMargin = albumBoundaryMargin === 0 || (seenHistoryLowerBound !== null && seenHistoryLowerBound <= Math.max(1, job.start_message_id - ALBUM_NEARBY_RADIUS));
-        const hasFullOutsideUpperMargin = albumBoundaryMargin === 0 || (seenHistoryUpperBound !== null && seenHistoryUpperBound >= job.end_message_id + ALBUM_NEARBY_RADIUS);
-
-        // Every message ID inside [pageCoveredLowerBound, pageCoveredUpperBound] not in pageMessagesById does not exist.
-        for (let pageIndex = 0; pageIndex < pageMessages.length; pageIndex += 1) {
-          const sourceMessage = pageMessages[pageIndex];
-          if (rangeCursor !== null) {
-            const gapFrom = ascending ? rangeCursor : sourceMessage.id + 1;
-            const gapTo = ascending ? sourceMessage.id - 1 : rangeCursor;
-            const missingGapCount = countGapIds(gapFrom, gapTo, terminalSourceIds);
-            if (missingGapCount > 0) {
-              jobRepository.recordProgress(job.id, {
-                nextMessageId: sourceMessage.id,
-                skippedIncrement: missingGapCount,
-                localSkipsIncrement: missingGapCount,
-              });
-            }
           }
 
           const nextCursorAfterMessage = ascending
@@ -1566,21 +1448,7 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
           const deferred = await processExistingMessage(
             sourceMessage,
             nextCursorAfterMessage,
-            async (message) => {
-              const cachedAlbum = resolveCachedAlbumMessages(
-                job,
-                message,
-                seenHistoryMessagesById,
-                seenHistoryLowerBound,
-                seenHistoryUpperBound,
-                hasFullOutsideLowerMargin,
-                hasFullOutsideUpperMargin,
-              );
-              if (cachedAlbum) {
-                return cachedAlbum;
-              }
-              return fetchAlbumMessages(client, job, message, telegramAttempt);
-            },
+            async () => sortMessagesById(historyWindow.filter((member) => getGroupedIdKey(member) === groupedId)),
           );
           if (deferred) {
             return;
@@ -1589,21 +1457,9 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
           rangeCursor = nextCursorAfterMessage;
         }
 
-        // Bound memory for long ranges: retain only a trailing window needed for cross-page album resolution.
-        if (seenHistoryMessagesById.size > MESSAGE_HISTORY_PAGE_SIZE * 2) {
-          const keepBoundary = ascending
-            ? lastIdInPage - ALBUM_NEARBY_RADIUS * 2
-            : lastIdInPage + ALBUM_NEARBY_RADIUS * 2;
-          for (const cachedId of seenHistoryMessagesById.keys()) {
-            if (ascending ? cachedId < keepBoundary : cachedId > keepBoundary) {
-              seenHistoryMessagesById.delete(cachedId);
-            }
-          }
-          if (ascending && seenHistoryLowerBound !== null) {
-            seenHistoryLowerBound = Math.max(seenHistoryLowerBound, keepBoundary);
-          } else if (!ascending && seenHistoryUpperBound !== null) {
-            seenHistoryUpperBound = Math.min(seenHistoryUpperBound, keepBoundary);
-          }
+        // Keep both sides of the earliest deferred album, including out-of-range siblings.
+        for (const id of seenHistoryMessagesById.keys()) {
+          if (Math.abs(edge - id) > ALBUM_NEARBY_RADIUS * 2) seenHistoryMessagesById.delete(id);
         }
         if (groupedMessagesCache.size > MESSAGE_HISTORY_PAGE_SIZE * 2) {
           groupedMessagesCache.clear();
@@ -1629,12 +1485,6 @@ export async function processJob(job: SyncJobRow, workerId: string, onHeartbeat:
               ? rangeCursor < job.end_message_id ? rangeCursor + 1 : null
               : rangeCursor > job.start_message_id ? rangeCursor - 1 : null;
           }
-        }
-        // Guard against any non-progressing mock/server response repeating the same boundary ID.
-        if (rangeCursor !== null && ((ascending && rangeCursor <= firstIdInPage) || (!ascending && rangeCursor >= firstIdInPage))) {
-          rangeCursor = ascending
-            ? lastIdInPage < job.end_message_id ? lastIdInPage + 1 : null
-            : lastIdInPage > job.start_message_id ? lastIdInPage - 1 : null;
         }
       }
     }

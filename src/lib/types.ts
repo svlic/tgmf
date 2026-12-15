@@ -39,6 +39,8 @@ export type TelegramAccountRow = {
   last_connected_at: string | null;
   flood_wait_until: string | null;
   pacing_hold_until: string | null;
+  read_recovery_at: string | null;
+  read_interval_ms: number;
   adaptive_interval_ms: number;
 };
 

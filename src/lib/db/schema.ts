@@ -14,6 +14,8 @@ export const schemaStatements = [
     last_connected_at TEXT,
     flood_wait_until TEXT,
     pacing_hold_until TEXT,
+    read_recovery_at TEXT,
+    read_interval_ms INTEGER NOT NULL DEFAULT 0,
     adaptive_interval_ms INTEGER NOT NULL DEFAULT 0
   );`,
   `CREATE TABLE IF NOT EXISTS telegram_login_sessions (
