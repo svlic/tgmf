@@ -1,31 +1,26 @@
 import type { ReactNode } from "react";
+import Link from "next/link";
+import { Send } from "lucide-react";
 import { APP_NAME } from "@/lib/constants";
 import { DashboardNav } from "@/components/dashboard/nav";
 
 export function DashboardLayoutShell({ children }: { children: ReactNode }) {
   return (
-    <div className="min-h-screen bg-background text-foreground">
-      <div className="border-b border-border/60 px-4 py-3 xl:hidden">
-        <div className="mx-auto flex max-w-[1400px] flex-col gap-3">
-          <div className="flex items-center justify-between gap-3">
-            <p className="text-sm font-semibold text-foreground">{APP_NAME}</p>
-          </div>
-          <DashboardNav />
-        </div>
-      </div>
-      <div className="mx-auto flex min-h-screen w-full max-w-[1400px] gap-6 px-4 py-6 sm:px-6 lg:px-8">
-        <aside className="hidden w-56 shrink-0 flex-col gap-6 xl:flex xl:sticky xl:top-6 xl:self-start xl:max-h-[calc(100vh-3rem)]">
-          <div className="space-y-1 border-b border-border/60 pb-5">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-muted-foreground">Admin</p>
-            <h1 className="text-lg font-semibold tracking-tight text-foreground">{APP_NAME}</h1>
-            <p className="text-xs leading-5 text-muted-foreground">Accounts, jobs, and worker status.</p>
-          </div>
-          <div className="min-h-0 flex-1 overflow-auto">
-            <DashboardNav />
-          </div>
-        </aside>
-        <main className="min-w-0 flex-1 pb-10">{children}</main>
-      </div>
+    <div className="mx-auto min-h-screen max-w-[1400px] xl:flex">
+      <aside className="border-b bg-card p-3 sm:flex sm:items-center sm:justify-between sm:px-6 xl:sticky xl:top-0 xl:block xl:h-screen xl:w-60 xl:shrink-0 xl:border-x xl:border-b-0 xl:px-4 xl:py-8">
+        <Link href="/jobs" className="mb-3 flex items-center gap-3 px-2 sm:mb-0 xl:mb-10">
+          <Send className="size-10 rounded-lg bg-primary p-2.5 text-primary-foreground" />
+          <span className="text-lg font-bold tracking-tight">
+            TGMF
+            <span className="block text-xs font-normal tracking-normal text-muted-foreground">{APP_NAME}</span>
+          </span>
+        </Link>
+        <p className="mb-3 hidden px-4 text-[11px] font-semibold uppercase tracking-[0.18em] text-muted-foreground xl:block">
+          Workspace
+        </p>
+        <DashboardNav />
+      </aside>
+      <main className="min-w-0 flex-1 px-4 py-6 sm:p-8 lg:p-10">{children}</main>
     </div>
   );
 }

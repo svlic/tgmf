@@ -87,6 +87,7 @@ function ActionFeedback({ feedback }: { feedback: { message: string; tone: Feedb
 }
 
 export function AccountCreateForm({ onCreated }: { onCreated?: (accountId: string) => void }) {
+  const [saving, setSaving] = useState(false);
   const [state, setState] = useState<FormState>({ error: null, success: null });
   return (
     <form
@@ -102,7 +103,10 @@ export function AccountCreateForm({ onCreated }: { onCreated?: (accountId: strin
           apiIdOverride: String(formData.get("apiIdOverride") || ""),
           apiHashOverride: String(formData.get("apiHashOverride") || ""),
         };
-        const result = await submitJson<{ account: { id: string } }>("/api/accounts", payload);
+        setSaving(true);
+        const result = await submitJson<{ account: { id: string } }>("/api/accounts", payload)
+          .catch(() => ({ ok: false as const, error: "Could not confirm account creation. Check the account list before retrying." }));
+        setSaving(false);
         if (!result.ok) {
           setState({ error: result.error, success: null });
           return;
@@ -119,7 +123,7 @@ export function AccountCreateForm({ onCreated }: { onCreated?: (accountId: strin
       </Field>
       <Field>
         <FieldLabel htmlFor="phoneNumber">Phone number</FieldLabel>
-        <Input id="phoneNumber" name="phoneNumber" placeholder="+1 555 123 4567" required />
+        <Input id="phoneNumber" name="phoneNumber" type="tel" autoComplete="tel" placeholder="+1 555 123 4567" required />
       </Field>
       <details className="md:col-span-2 rounded-lg border border-border/70 p-4">
         <summary className="cursor-pointer text-sm font-medium">Custom API credentials (optional)</summary>
@@ -131,13 +135,13 @@ export function AccountCreateForm({ onCreated }: { onCreated?: (accountId: strin
           </Field>
           <Field>
             <FieldLabel htmlFor="apiHashOverride">API hash override</FieldLabel>
-            <Input id="apiHashOverride" name="apiHashOverride" placeholder="Optional API hash override" />
+            <Input id="apiHashOverride" name="apiHashOverride" type="password" autoComplete="off" placeholder="Optional API hash override" />
             <FieldDescription>Useful when isolating one account from the default app credentials.</FieldDescription>
           </Field>
         </div>
       </details>
       <div className="md:col-span-2 flex flex-wrap items-center justify-between gap-4 pt-2">
-        <Button type="submit">Add account</Button>
+        <Button type="submit" disabled={saving}>{saving ? "Adding…" : "Add account"}</Button>
         <FormFeedback state={state} />
       </div>
     </form>
@@ -162,6 +166,8 @@ function getDialogRef(dialog: JobAccountOption["dialogs"][number]) {
 }
 
 export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
+  const [saving, setSaving] = useState(false);
+  const [start, setStart] = useState("");
   const [state, setState] = useState<FormState>({ error: null, success: null });
   const [selectedAccountId, setSelectedAccountId] = useState(accounts[0]?.id ?? "");
   const [selection, setSelection] = useState<"range" | "search">("range");
@@ -199,13 +205,17 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
           regexWhitelist: parseFilterLines(formData.get("regexWhitelist")),
           regexBlacklist: parseFilterLines(formData.get("regexBlacklist")),
         };
-        const result = await submitJson<{ job: SyncJobRow | null }>("/api/jobs", payload);
+        setSaving(true);
+        const result = await submitJson<{ job: SyncJobRow | null }>("/api/jobs", payload)
+          .catch(() => ({ ok: false as const, error: "Could not confirm draft creation. Check your jobs before retrying." }));
         if (!result.ok) {
+          setSaving(false);
           setState({ error: result.error, success: null });
           return;
         }
 
         if (!result.data.job) {
+          setSaving(false);
           setState({ error: "Job was created, but the server did not return its details.", success: null });
           return;
         }
@@ -214,10 +224,9 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
         window.location.replace(`/jobs/${result.data.job.id}`);
       }}
     >
-      <fieldset className="space-y-6" disabled={!hasAccounts} aria-disabled={!hasAccounts}>
+      <fieldset className="space-y-6 [&>fieldset]:bg-card [&>fieldset]:shadow-[var(--shadow-panel)] [&>fieldset]:pt-0 [&_legend]:float-left [&_legend]:w-full [&_legend]:border-b [&_legend]:px-0 [&_legend]:py-4 md:[&_legend]:col-span-2" disabled={!hasAccounts || saving}>
         <fieldset className="grid gap-5 rounded-lg border border-border/70 p-5 md:grid-cols-2">
           <legend className="px-2 text-lg font-semibold">1. Account and channels</legend>
-          <p className="text-sm text-muted-foreground md:col-span-2">Choose the account that can access both the source and target.</p>
           <Field className="md:col-span-2">
             <FieldLabel htmlFor="accountId">Telegram account</FieldLabel>
             <Select id="accountId" name="accountId" value={selectedAccountId} onChange={(event) => setSelectedAccountId(event.target.value)} required>
@@ -228,18 +237,12 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
               ))}
             </Select>
             <FieldDescription>
-              Source and target suggestions below come from cached dialogs for the selected account. You can still type a username, peer ID, or invite ref
-              manually.
+              Choose an account with access to both channels. Select a saved dialog or enter a channel manually.
             </FieldDescription>
           </Field>
           <Field>
             <FieldLabel htmlFor="sourceChannelRef">Source channel</FieldLabel>
             <Input id="sourceChannelRef" name="sourceChannelRef" list="selected-account-dialogs" placeholder="username, peer ID, or invite ref" required />
-            <FieldDescription>
-              {selectedAccount
-                ? `${selectedAccount.dialogs.length} cached dialogs available for ${selectedAccount.label}.`
-                : "Select an account to use cached dialog suggestions."}
-            </FieldDescription>
           </Field>
           <Field>
             <FieldLabel htmlFor="targetChannelRef">Target channel</FieldLabel>
@@ -258,14 +261,14 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
         <fieldset className="grid gap-5 rounded-lg border border-border/70 p-5 md:grid-cols-2">
           <legend className="px-2 text-lg font-semibold">2. Message selection</legend>
           <Field className="md:col-span-2">
-            <FieldLabel htmlFor="selection">Message selection</FieldLabel>
-            <Select id="selection" name="selection" value={selection} onChange={(event) => setSelection(event.target.value === "search" ? "search" : "range")}>
-              <option value="range">ID range</option>
-              <option value="search">Telegram search</option>
-            </Select>
-            <FieldDescription>
-              Search uses Telegram&apos;s server-side query to pick candidates; keyword/regex and media filters still apply afterward.
-            </FieldDescription>
+            <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1 sm:max-w-sm">
+              {(["range", "search"] as const).map((option) => (
+                <label key={option} className="flex min-h-11 cursor-pointer items-center justify-center rounded-md px-2 text-center text-sm font-medium text-muted-foreground has-checked:bg-card has-checked:text-primary has-checked:shadow-sm has-focus-visible:ring-2 has-focus-visible:ring-ring">
+                  <input type="radio" className="sr-only" name="selection" value={option} checked={selection === option} onChange={() => setSelection(option)} />
+                  {option === "range" ? "ID range" : "Telegram search"}
+                </label>
+              ))}
+            </div>
           </Field>
           <Field className="md:col-span-2" hidden={selection !== "search"}>
             <FieldLabel htmlFor="searchQuery">Search query</FieldLabel>
@@ -277,7 +280,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
               disabled={selection !== "search"}
               required={selection === "search"}
             />
-            <FieldDescription>Required for search selection. Independent from keyword whitelist filters below.</FieldDescription>
+            <FieldDescription>Telegram finds matching messages first. Your filters apply afterward.</FieldDescription>
           </Field>
           <Field>
             <FieldLabel htmlFor="startMessageId">Start message ID</FieldLabel>
@@ -287,6 +290,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
               type="number"
               min={1}
               placeholder="1"
+              onChange={(event) => setStart(event.target.value)}
               required={selection === "range"}
               aria-describedby="startMessageId-description"
             />
@@ -300,7 +304,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
               id="endMessageId"
               name="endMessageId"
               type="number"
-              min={1}
+              min={start || 1}
               placeholder="100"
               required={selection === "range"}
               aria-describedby="endMessageId-description"
@@ -345,7 +349,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
             </FieldDescription>
           </Field>
           <Field>
-            <FieldLabel htmlFor="delaySeconds">Delay between messages</FieldLabel>
+            <FieldLabel htmlFor="delaySeconds">Delay between messages (seconds)</FieldLabel>
             <Input id="delaySeconds" name="delaySeconds" type="number" min={0} defaultValue={2} placeholder="2" required />
             <FieldDescription>Throttle sends when the target channel is rate sensitive.</FieldDescription>
           </Field>
@@ -405,8 +409,8 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
         </fieldset>
         <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
           <div className="space-y-2">
-            <Button type="submit" disabled={!hasAccounts}>
-              Create draft
+            <Button type="submit" disabled={!hasAccounts || saving}>
+              {saving ? "Creating draft…" : "Create draft"}
             </Button>
             <p className="text-xs text-muted-foreground">Review the job details before starting the transfer.</p>
           </div>
@@ -721,7 +725,7 @@ export function JobActionButtons({ jobId, status }: { jobId: string; status: str
   }
 
   return (
-    <div className="flex flex-wrap gap-2 rounded-lg border border-border/70 bg-background/75 p-3">
+    <div className="flex flex-wrap gap-2 empty:hidden">
       {status === "draft" ? (
         <Button
           size="sm"
@@ -733,36 +737,37 @@ export function JobActionButtons({ jobId, status }: { jobId: string; status: str
           {pendingAction === "start" ? "Starting..." : "Start"}
         </Button>
       ) : null}
-      <Button
+      {["pending", "running"].includes(status) && <Button
         variant="secondary"
         size="sm"
         onClick={() => {
           void runAction("pause", `/api/jobs/${jobId}/pause`, "Pausing job...", "Job paused");
         }}
-        disabled={disabled || !["pending", "running"].includes(status)}
+        disabled={disabled}
       >
         {pendingAction === "pause" ? "Pausing..." : "Pause"}
-      </Button>
-      <Button
-        variant="secondary"
+      </Button>}
+      {["paused", "failed"].includes(status) && <Button
         size="sm"
         onClick={() => {
           void runAction("resume", `/api/jobs/${jobId}/resume`, "Resuming job...", "Job resumed");
         }}
-        disabled={disabled || !["paused", "failed"].includes(status)}
+        disabled={disabled}
       >
         {pendingAction === "resume" ? "Resuming..." : "Resume"}
-      </Button>
-      <Button
-        variant="danger"
+      </Button>}
+      {status !== "completed" && status !== "cancelled" && <Button
+        variant="secondary"
+        className="text-destructive hover:bg-destructive/10"
         size="sm"
         onClick={() => {
+          if (!window.confirm("Cancel this job? You cannot resume it afterward. Messages already sent will stay in the target channel.")) return;
           void runAction("cancel", `/api/jobs/${jobId}/cancel`, "Cancelling job...", "Job cancelled");
         }}
-        disabled={disabled || status === "completed" || status === "cancelled"}
+        disabled={disabled}
       >
         {pendingAction === "cancel" ? "Cancelling..." : "Cancel"}
-      </Button>
+      </Button>}
       <ActionFeedback feedback={feedback} />
     </div>
   );

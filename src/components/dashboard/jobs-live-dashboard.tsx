@@ -1,190 +1,235 @@
 "use client";
 
 import Link from "next/link";
+import { useState } from "react";
+import { Activity, CircleCheck, Clock3, Layers, Plus, RefreshCw, Search, Server, Users } from "lucide-react";
 import { PageHeader } from "@/components/dashboard/page-header";
-import { SectionHeading } from "@/components/ui/section-heading";
 import { StatTile } from "@/components/dashboard/stat-tile";
 import { JobActionButtons } from "@/components/dashboard/forms";
 import { LinkButton } from "@/components/ui/link-button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
+import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { EmptyState } from "@/components/ui/empty-state";
 import { PollRefreshBanner } from "@/components/dashboard/poll-refresh-banner";
 import { usePollJson } from "@/hooks/use-poll-json";
-import {
-  JOBS_MUTATED_EVENT,
-  JOBS_POLL_INTERVAL_MS,
-  type JobsOverviewSnapshot,
-} from "@/lib/jobs-snapshots";
+import { JOBS_MUTATED_EVENT, JOBS_POLL_INTERVAL_MS, type JobsOverviewSnapshot } from "@/lib/jobs-snapshots";
 import { formatJobDateTime, formatMessageBounds, jobStatusVariant } from "@/lib/job-ui";
 
-function workerBadgeVariant(worker: { status: string } | null, stale: boolean) {
-  if (!worker || stale) {
-    return "red" as const;
-  }
-
-  return "green" as const;
-}
-
-function workerLabel(worker: { status: string } | null, stale: boolean) {
-  if (!worker) {
-    return "offline";
-  }
-
-  return stale ? "stale" : worker.status;
-}
-
-type JobsLiveDashboardProps = {
-  initial: JobsOverviewSnapshot;
-};
-
-export function JobsLiveDashboard({ initial }: JobsLiveDashboardProps) {
-  const { data, fetchError } = usePollJson({
+export function JobsLiveDashboard({ initial }: { initial: JobsOverviewSnapshot }) {
+  const { data, fetchError, refresh } = usePollJson({
     url: "/api/jobs/overview",
     intervalMs: JOBS_POLL_INTERVAL_MS,
     initialData: initial,
     mutateEventName: JOBS_MUTATED_EVENT,
     shouldPoll: (snapshot) => snapshot.needs_polling,
   });
-
-  const hasJobs = data.stats.total > 0;
+  const [refreshing, setRefreshing] = useState(false);
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("");
+  const { stats, worker, worker_is_stale: stale } = data;
+  const ready = data.ready_accounts > 0;
+  const term = query.trim().toLowerCase();
+  const groups = [
+    { title: "Active queue", jobs: data.active_jobs },
+    { title: "History", jobs: data.archived_jobs },
+  ]
+    .map(({ title, jobs }) => ({
+      title,
+      jobs: jobs.filter(
+        (job) =>
+          (!status || job.status === status) &&
+          [job.source_channel_ref, job.target_channel_ref, job.account_label, job.id].some((text) =>
+            text?.toLowerCase().includes(term),
+          ),
+      ),
+    }))
+    .filter(({ jobs }) => jobs.length);
 
   return (
     <div className="space-y-6">
       <PageHeader
-        eyebrow="Operations"
+        eyebrow="Overview"
         title="Transfer jobs"
-        description="Monitor the worker, scan active work, and open job details for recovery actions."
         actions={
           <>
-            <LinkButton href="/jobs/new">Create job</LinkButton>
-            <LinkButton href="/accounts" variant="secondary">
-              Accounts
+            <Button
+              variant="secondary"
+              aria-label="Refresh jobs"
+              title="Refresh jobs"
+              disabled={refreshing}
+              onClick={async () => {
+                setRefreshing(true);
+                await refresh();
+                setRefreshing(false);
+              }}
+            >
+              <RefreshCw className={`size-4 ${refreshing ? "motion-safe:animate-spin" : ""}`} />
+            </Button>
+            <LinkButton href="/jobs/new">
+              <Plus className="size-4" />
+              Create job
             </LinkButton>
           </>
         }
       />
-
       <PollRefreshBanner message={fetchError} />
-
-      <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <StatTile label="Total" value={data.stats.total} />
-        <StatTile label="Active" value={data.stats.active} />
-        <StatTile label="Queued" value={data.stats.queued} />
-        <StatTile label="Completed" value={data.stats.completed} />
+      <section className="grid grid-cols-2 gap-3 lg:grid-cols-4 [&_svg]:float-right [&_svg]:size-8 [&_svg]:rounded-lg [&_svg]:p-1.5 sm:[&_svg]:size-10 sm:[&_svg]:p-2.5">
+        <StatTile
+          label="Total jobs"
+          value={stats.total}
+          icon={<Layers className="bg-secondary text-secondary-foreground" />}
+        />
+        <StatTile label="Active" value={stats.active} icon={<Activity className="bg-primary/10 text-primary" />} />
+        <StatTile
+          label="Queued"
+          value={stats.queued}
+          icon={<Clock3 className="bg-warning/15 text-warning-foreground" />}
+        />
+        <StatTile
+          label="Completed"
+          value={stats.completed}
+          icon={<CircleCheck className="bg-success/15 text-success-foreground" />}
+        />
       </section>
-
-      <Card>
-        <CardContent className="flex flex-col gap-4 p-5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
-          <div className="space-y-1">
-            <p className="text-sm font-medium text-foreground">Worker</p>
-            <p className="text-xs leading-5 text-muted-foreground">
-              Single-worker deployment. Heartbeat: {data.worker_heartbeat_label}.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <Badge variant={workerBadgeVariant(data.worker, data.worker_is_stale)}>
-              {workerLabel(data.worker, data.worker_is_stale)}
-            </Badge>
-            <span className="text-xs text-muted-foreground">
-              Ready accounts {data.ready_accounts}/{data.total_accounts}
-            </span>
-            {data.stats.failed > 0 ? (
-              <span className="text-xs font-medium text-destructive">{data.stats.failed} failed</span>
-            ) : null}
-            <span className="font-mono text-xs text-muted-foreground">
-              Job: {data.worker?.current_job_id ?? "idle"}
-            </span>
-          </div>
-        </CardContent>
+      <Card className="flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3 text-sm sm:px-5">
+        <span className="flex items-center gap-2 font-medium">
+          <Server className="size-4 text-muted-foreground" />
+          Worker
+          <Badge variant={stale ? "red" : "green"}>{!worker ? "offline" : stale ? "stale" : worker.status}</Badge>
+        </span>
+        <span className="text-xs text-muted-foreground">Last heartbeat: {data.worker_heartbeat_label}</span>
+        {worker?.current_job_id && (
+          <Link className="font-mono text-xs text-primary hover:underline" href={`/jobs/${worker.current_job_id}`}>
+            {worker.current_job_id}
+          </Link>
+        )}
+        <Link href="/accounts" className="flex items-center gap-2 hover:text-primary sm:ml-auto">
+          <Users className="size-4" />
+          {data.ready_accounts}/{data.total_accounts} accounts ready
+        </Link>
       </Card>
-
-      {!hasJobs ? (
+      {!stats.total ? (
         <EmptyState
-          title="No jobs yet"
-          description="Create a transfer job to start syncing messages between channels."
+          title="No transfer jobs yet"
+          description={
+            ready
+              ? "Create a draft to review your channels and message selection before sending."
+              : "Connect a Telegram account to start transferring messages between channels."
+          }
         >
-          <LinkButton href="/jobs/new">Create first job</LinkButton>
+          <LinkButton href={ready ? "/jobs/new" : "/accounts"}>
+            {ready ? "Create first job" : data.total_accounts ? "Finish login" : "Add account"}
+          </LinkButton>
         </EmptyState>
       ) : (
-        <div className="space-y-8">
-          <section className="space-y-3">
-            <SectionHeading title="Active queue" />
-            {data.active_jobs.length === 0 ? (
-              <p className="text-sm text-muted-foreground">No active jobs. Queued work will appear here.</p>
-            ) : (
-              <ul className="divide-y divide-border/70 overflow-hidden rounded-[var(--radius-xl)] border border-border/70 bg-card shadow-[var(--shadow-panel)]">
-                {data.active_jobs.map((job) => (
-                  <li key={job.id} className="px-4 py-4 sm:px-5">
-                    <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-                      <div className="min-w-0 space-y-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Link href={`/jobs/${job.id}`} className="font-medium text-foreground hover:text-primary">
-                            {job.source_channel_ref} → {job.target_channel_ref}
-                          </Link>
-                          <Badge variant={jobStatusVariant(job.status)}>{job.status}</Badge>
-                          <Badge variant="slate">{job.mode}</Badge>
-                        </div>
-                        <p className="text-xs text-muted-foreground">
-                          {job.account_label ?? "Deleted account"} ·{" "}
-                          {formatMessageBounds(job.selection, job.start_message_id, job.end_message_id)} ·{" "}
-                          {job.processed_messages}/{job.total_messages} ({job.progress_percent}%)
-                        </p>
-                        <div className="h-1.5 max-w-md overflow-hidden rounded-full bg-secondary">
-                          <div
-                            className="h-full rounded-full bg-primary transition-[width] duration-500"
-                            style={{ width: `${job.progress_percent}%` }}
-                          />
-                        </div>
-                        {job.last_error_message && job.last_error_code !== "telegram_flood_wait" ? (
-                          <p className="text-xs leading-5 text-destructive/90">{job.last_error_message}</p>
-                        ) : null}
-                      </div>
-                      <div className="flex shrink-0 flex-col gap-3 sm:items-end">
-                        <LinkButton href={`/jobs/${job.id}`} variant="secondary" size="sm">
-                          Details
-                        </LinkButton>
-                        <JobActionButtons jobId={job.id} status={job.status} />
-                      </div>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+        <Card>
+          <div className="flex flex-wrap items-center gap-3 p-4 sm:px-5">
+            <div className="relative min-w-0 grow sm:max-w-sm">
+              <Search className="absolute top-3 left-3 size-4 text-muted-foreground" />
+              <Input
+                type="search"
+                className="pl-9"
+                aria-label="Search jobs"
+                placeholder="Search channels, accounts or IDs"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
+            <Select
+              aria-label="Filter by status"
+              className="w-auto"
+              value={status}
+              onChange={(e) => setStatus(e.target.value)}
+            >
+              <option value="">All statuses</option>
+              {["draft", "pending", "running", "paused", "failed", "completed", "cancelled"].map((s) => (
+                <option key={s} value={s}>
+                  {s[0].toUpperCase() + s.slice(1)}
+                </option>
+              ))}
+            </Select>
+            {stats.failed > 0 && (
+              <Button
+                variant="ghost"
+                className="text-destructive sm:ml-auto"
+                onClick={() => {
+                  setStatus("failed");
+                  setQuery("");
+                }}
+              >
+                {stats.failed} failed
+              </Button>
             )}
-          </section>
-
-          {data.archived_jobs.length > 0 ? (
-            <section className="space-y-3">
-              <SectionHeading title="History" />
-              <ul className="divide-y divide-border/70 overflow-hidden rounded-[var(--radius-xl)] border border-border/70 bg-card shadow-[var(--shadow-panel)]">
-                {data.archived_jobs.map((job) => (
+          </div>
+          {!groups.length && (
+            <EmptyState title="No matching jobs" description="Try another channel, account or status.">
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setQuery("");
+                  setStatus("");
+                }}
+              >
+                Clear filters
+              </Button>
+            </EmptyState>
+          )}
+          {groups.map(({ title, jobs }) => (
+            <section key={title}>
+              <h2 className="border-y bg-muted/60 px-5 py-2 text-sm font-semibold">
+                {title} <span className="ml-1 text-muted-foreground">{jobs.length}</span>
+              </h2>
+              <ul className="divide-y">
+                {jobs.map((job) => (
                   <li
                     key={job.id}
-                    className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:px-5"
+                    className="flex flex-col gap-4 px-5 py-4 transition-colors hover:bg-muted/30 lg:flex-row lg:items-center"
                   >
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1 space-y-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        <Link
-                          href={`/jobs/${job.id}`}
-                          className="truncate text-sm font-medium text-foreground hover:text-primary"
-                        >
+                        <Link href={`/jobs/${job.id}`} className="font-medium hover:text-primary">
                           {job.source_channel_ref} → {job.target_channel_ref}
                         </Link>
                         <Badge variant={jobStatusVariant(job.status)}>{job.status}</Badge>
                       </div>
-                      <p className="mt-1 text-xs text-muted-foreground">
-                        {job.account_label ?? "—"} · Finished {formatJobDateTime(job.finished_at)}
+                      <p className="text-xs text-muted-foreground">
+                        {job.account_label ?? "Deleted account"} · {job.mode} ·{" "}
+                        {formatMessageBounds(job.selection, job.start_message_id, job.end_message_id)}
+                        {job.finished_at && ` · Finished ${formatJobDateTime(job.finished_at)}`}
                       </p>
+                      {job.last_error_message && job.last_error_code !== "telegram_flood_wait" && (
+                        <p className="text-xs text-destructive">{job.last_error_message}</p>
+                      )}
                     </div>
-                    <LinkButton href={`/jobs/${job.id}`} variant="secondary" size="sm">
-                      Open
-                    </LinkButton>
+                    <div className="space-y-2 text-xs tabular-nums lg:w-40">
+                      <p className="flex justify-between">
+                        <span className="text-muted-foreground">
+                          {job.processed_messages} / {job.total_messages}
+                        </span>
+                        {job.progress_percent}%
+                      </p>
+                      <div className="h-1.5 overflow-hidden rounded-full bg-secondary">
+                        <div
+                          className="h-full rounded-full bg-primary transition-[width] duration-500"
+                          style={{ width: `${job.progress_percent}%` }}
+                        />
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 lg:w-60 lg:justify-end">
+                      <JobActionButtons jobId={job.id} status={job.status} />
+                      <LinkButton href={`/jobs/${job.id}`} variant="secondary" size="sm">
+                        Details
+                      </LinkButton>
+                    </div>
                   </li>
                 ))}
               </ul>
             </section>
-          ) : null}
-        </div>
+          ))}
+        </Card>
       )}
     </div>
   );

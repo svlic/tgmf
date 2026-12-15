@@ -11,10 +11,10 @@ type PageHeaderProps = {
 
 export function PageHeader({ eyebrow, title, description, actions, className }: PageHeaderProps) {
   return (
-    <div className={cn("flex flex-col gap-4 border-b border-border/60 pb-5 sm:flex-row sm:items-end sm:justify-between", className)}>
-      <div className="max-w-2xl space-y-2">
+    <div className={cn("flex flex-wrap items-center justify-between gap-3", className)}>
+      <div className="min-w-0 max-w-2xl space-y-1">
         {eyebrow ? (
-          <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-muted-foreground">{eyebrow}</p>
+          <p className="text-[11px] font-semibold uppercase tracking-[0.18em] text-primary">{eyebrow}</p>
         ) : null}
         <h1 className="text-2xl font-semibold tracking-tight text-foreground text-balance">{title}</h1>
         {description ? <p className="text-sm leading-6 text-muted-foreground">{description}</p> : null}

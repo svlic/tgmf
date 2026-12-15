@@ -17,11 +17,7 @@ import {
 import { EmptyState } from "@/components/ui/empty-state";
 import { PollRefreshBanner } from "@/components/dashboard/poll-refresh-banner";
 import { usePollJson } from "@/hooks/use-poll-json";
-import {
-  JOBS_MUTATED_EVENT,
-  JOBS_POLL_INTERVAL_MS,
-  type JobDetailSnapshot,
-} from "@/lib/jobs-snapshots";
+import { JOBS_MUTATED_EVENT, JOBS_POLL_INTERVAL_MS, type JobDetailSnapshot } from "@/lib/jobs-snapshots";
 import { formatJobDateTime, formatMessageBounds, jobStatusVariant } from "@/lib/job-ui";
 import { parseAllowedMediaTypeList, parseJsonStringList } from "@/lib/media-types";
 
@@ -82,7 +78,33 @@ export function JobDetailLive({ initial }: JobDetailLiveProps) {
 
       <PollRefreshBanner message={fetchError} />
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="flex flex-wrap items-center gap-4">
+        <div
+          className="h-2 min-w-32 flex-1 overflow-hidden rounded-full bg-secondary"
+          role="progressbar"
+          aria-label="Transfer progress"
+          aria-valuenow={data.progress_percent}
+        >
+          <div
+            className="h-full rounded-full bg-primary transition-[width] duration-500"
+            style={{ width: `${data.progress_percent}%` }}
+          />
+        </div>
+        <JobActionButtons jobId={job.id} status={job.status} />
+      </div>
+      {job.last_error_message && job.last_error_code !== "telegram_flood_wait" && (
+        <p
+          role="alert"
+          className={
+            job.last_error_code === "transient_retry_scheduled"
+              ? "rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning-foreground"
+              : "rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive"
+          }
+        >
+          {job.last_error_message}
+        </p>
+      )}
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatTile
           label="Progress"
           value={`${data.progress_percent}%`}
@@ -107,48 +129,32 @@ export function JobDetailLive({ initial }: JobDetailLiveProps) {
         />
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <StatTile
-          label="Send attempts"
-          value={job.send_attempts}
-          hint={`${job.forward_attempts} forward attempts`}
-        />
-        <StatTile
-          label="Forward mapping"
-          value={`${job.forward_confirmed} confirmed`}
-          hint={`${job.forward_unmapped} unmapped`}
-        />
-        <StatTile
-          label="Local skips"
-          value={job.local_skips}
-          hint={`${job.flood_wait_events} FloodWait events`}
-        />
-        <StatTile label="Last send attempt" value={formatJobDateTime(job.last_send_attempt_at)} />
-      </div>
-
-      <div className="h-2 overflow-hidden rounded-full bg-secondary">
-        <div
-          className="h-full rounded-full bg-primary transition-[width] duration-500"
-          style={{ width: `${data.progress_percent}%` }}
-        />
-      </div>
-
-      <Card>
-        <CardContent className="space-y-4 p-5">
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-sm font-medium text-foreground">Lifecycle actions</p>
-            <Badge variant={jobStatusVariant(job.status)}>{job.status}</Badge>
-          </div>
-          <JobActionButtons jobId={job.id} status={job.status} />
-          {job.last_error_message && job.last_error_code !== "telegram_flood_wait" ? (
-            <p className={
-              job.last_error_code === "transient_retry_scheduled"
-                ? "rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-sm text-warning-foreground"
-                : "rounded-lg border border-destructive/20 bg-destructive/5 px-3 py-2 text-sm text-destructive"
-            }>
-              {job.last_error_message}
-            </p>
-          ) : null}
+      <details className="rounded-lg border bg-card p-4">
+        <summary className="text-sm font-medium">
+          Delivery diagnostics · {job.send_attempts} attempts · {job.flood_wait_events} FloodWait events
+        </summary>
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <StatTile label="Send attempts" value={job.send_attempts} hint={`${job.forward_attempts} forward attempts`} />
+          <StatTile
+            label="Forward mapping"
+            value={`${job.forward_confirmed} confirmed`}
+            hint={`${job.forward_unmapped} unmapped`}
+          />
+          <StatTile label="Local skips" value={job.local_skips} hint={`${job.flood_wait_events} FloodWait events`} />
+          <StatTile label="Last send attempt" value={formatJobDateTime(job.last_send_attempt_at)} />
+        </div>
+      </details>
+      <details className="rounded-lg border bg-card p-4" open={job.status === "draft"}>
+        <summary className="text-sm font-medium">
+          Transfer settings · {job.album_strategy.replaceAll("_", " ")} · {job.delay_seconds}s delay ·{" "}
+          {allowedMediaTypes.length +
+            keywordWhitelist.length +
+            keywordBlacklist.length +
+            regexWhitelist.length +
+            regexBlacklist.length}{" "}
+          filters
+        </summary>
+        <div className="mt-4 space-y-4">
           <div className="grid gap-4 md:grid-cols-2">
             <div className="rounded-lg border border-border/60 p-4">
               <FilterList label="Keyword whitelist" values={keywordWhitelist} />
@@ -177,15 +183,17 @@ export function JobDetailLive({ initial }: JobDetailLiveProps) {
               )}
             </div>
           </div>
-        </CardContent>
-      </Card>
+        </div>
+      </details>
 
       <Card>
         <CardHeader>
-          <CardDescription>
-            Showing the latest {data.records.length} of {data.record_count} records to keep live refresh responsive.
-          </CardDescription>
           <CardTitle>Transfer records</CardTitle>
+          {data.record_count > 0 && (
+            <CardDescription>
+              Latest {data.records.length} of {data.record_count} records
+            </CardDescription>
+          )}
         </CardHeader>
         <CardContent>
           {data.records.length === 0 ? (
@@ -194,7 +202,7 @@ export function JobDetailLive({ initial }: JobDetailLiveProps) {
               description="Transfer attempts will appear here once the worker processes this job."
             />
           ) : (
-            <DataTable>
+            <DataTable className="min-w-[760px]">
               <DataTableHead>
                 <DataTableRow>
                   <DataTableHeader>Source</DataTableHeader>

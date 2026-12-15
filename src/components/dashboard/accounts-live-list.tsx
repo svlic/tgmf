@@ -1,12 +1,13 @@
 "use client";
 
 import { useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Plus } from "lucide-react";
 import { AccountActionButtons, AccountCreateForm } from "@/components/dashboard/forms";
 import { PollRefreshBanner } from "@/components/dashboard/poll-refresh-banner";
 import { PageHeader } from "@/components/dashboard/page-header";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { EmptyState } from "@/components/ui/empty-state";
 import { usePollJson } from "@/hooks/use-poll-json";
 import {
   ACCOUNTS_MUTATED_EVENT,
@@ -21,6 +22,7 @@ type AccountsLiveListProps = {
 
 export function AccountsLiveList({ initial }: AccountsLiveListProps) {
   const [createdAccountId, setCreatedAccountId] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
   const { data, fetchError } = usePollJson({
     url: "/api/accounts/overview",
     intervalMs: ACCOUNTS_POLL_INTERVAL_MS,
@@ -34,23 +36,38 @@ export function AccountsLiveList({ initial }: AccountsLiveListProps) {
       <PageHeader
         eyebrow="Telegram"
         title="Accounts"
-        description="Onboard identities, run login flows, and refresh channel dialogs."
+        description="Sign in to Telegram and refresh the channels available for transfers."
+        actions={
+          data.accounts.length > 0 && (
+            <Button
+              variant={adding ? "secondary" : "default"}
+              aria-expanded={adding}
+              onClick={() => setAdding(!adding)}
+            >
+              {!adding && <Plus className="size-4" />}
+              {adding ? "Close form" : "Add account"}
+            </Button>
+          )
+        }
       />
 
       <PollRefreshBanner message={fetchError} />
 
-      <Card>
-        <CardContent className="p-6">
-          <AccountCreateForm onCreated={setCreatedAccountId} />
-        </CardContent>
-      </Card>
+      {(adding || !data.accounts.length) && (
+        <Card>
+          <CardContent className="space-y-5 p-5">
+            <h2 className="text-lg font-semibold">Connect an account</h2>
+            <AccountCreateForm
+              onCreated={(id) => {
+                setCreatedAccountId(id);
+                setAdding(false);
+              }}
+            />
+          </CardContent>
+        </Card>
+      )}
 
-      {data.accounts.length === 0 ? (
-        <EmptyState
-          title="No accounts"
-          description="Use the form above to add a phone number and start the Telegram login flow."
-        />
-      ) : (
+      {data.accounts.length > 0 && (
         <ul className="space-y-4">
           {data.accounts.map((account) => (
             <li key={account.id}>
@@ -60,7 +77,9 @@ export function AccountsLiveList({ initial }: AccountsLiveListProps) {
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
                         <h2 className="text-lg font-semibold text-foreground">{account.label}</h2>
-                        <Badge variant={loginStateVariant(account.login_state)}>{account.login_state}</Badge>
+                        <Badge variant={loginStateVariant(account.login_state)}>
+                          {account.login_state.replaceAll("_", " ")}
+                        </Badge>
                       </div>
                       <p className="mt-1 text-sm text-muted-foreground">{account.phone_number}</p>
                     </div>
