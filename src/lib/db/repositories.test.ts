@@ -17,6 +17,7 @@ function createJob(accountId: string) {
     targetChannelRef: "target",
     startMessageId: 1,
     endMessageId: 1,
+    delaySeconds: 2,
     jobOrder: "asc",
     mode: "forward",
     albumStrategy: "full_group",
@@ -64,6 +65,7 @@ describe("jobRepository.create search selection", () => {
 
     expect(job).toMatchObject({
       selection: "search",
+      delay_seconds: 3,
       start_message_id: 0,
       end_message_id: 0,
       total_messages: 0,
