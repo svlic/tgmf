@@ -55,6 +55,8 @@ it("reports an unresponsive main thread before it unblocks, then reports recover
       }
     });
     expect(events.find((event) => event.event === "worker_health")).toMatchObject({
+      timestamp: expect.stringMatching(/\+08:00$/),
+      operationStartedAt: expect.stringMatching(/\+08:00$/),
       workerId: "diagnostic-test", jobId: "job-diagnostic-test", phase: "fetch_album", mainStage: "operation",
     });
     expect(unresponsiveBeforeBlockFinished).toBe(true);

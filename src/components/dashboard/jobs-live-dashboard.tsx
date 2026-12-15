@@ -16,7 +16,8 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { PollRefreshBanner } from "@/components/dashboard/poll-refresh-banner";
 import { usePollJson } from "@/hooks/use-poll-json";
 import { JOBS_MUTATED_EVENT, JOBS_POLL_INTERVAL_MS, type JobsOverviewSnapshot } from "@/lib/jobs-snapshots";
-import { formatJobDateTime, formatMessageBounds, jobStatusVariant } from "@/lib/job-ui";
+import { formatDateTime } from "@/lib/display-time";
+import { formatMessageBounds, jobStatusVariant } from "@/lib/job-ui";
 
 export function JobsLiveDashboard({ initial }: { initial: JobsOverviewSnapshot }) {
   const { data, fetchError, refresh } = usePollJson({
@@ -198,7 +199,7 @@ export function JobsLiveDashboard({ initial }: { initial: JobsOverviewSnapshot }
                       <p className="text-xs text-muted-foreground">
                         {job.account_label ?? "Deleted account"} · {job.mode} ·{" "}
                         {formatMessageBounds(job.selection, job.start_message_id, job.end_message_id)}
-                        {job.finished_at && ` · Finished ${formatJobDateTime(job.finished_at)}`}
+                        {job.finished_at && ` · Finished ${formatDateTime(job.finished_at)}`}
                       </p>
                       {job.last_error_message && job.last_error_code !== "telegram_flood_wait" && (
                         <p className="text-xs text-destructive">{job.last_error_message}</p>

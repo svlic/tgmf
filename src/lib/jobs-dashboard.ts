@@ -6,7 +6,8 @@ import {
   workerRepository,
 } from "@/lib/db/repositories";
 import { WORKER_HEARTBEAT_STALE_MS } from "@/lib/constants";
-import { formatJobDateTime, jobProgressPercent } from "@/lib/job-ui";
+import { formatDateTime } from "@/lib/display-time";
+import { jobProgressPercent } from "@/lib/job-ui";
 import { JOB_DETAIL_RECORD_LIMIT } from "@/lib/jobs-snapshots";
 import type {
   JobDetailSnapshot,
@@ -70,7 +71,7 @@ export function buildJobsOverviewSnapshot(): JobsOverviewSnapshot {
     },
     worker,
     worker_is_stale: workerIsStale,
-    worker_heartbeat_label: worker ? formatJobDateTime(worker.heartbeat_at) : "never",
+    worker_heartbeat_label: worker ? formatDateTime(worker.heartbeat_at) : "never",
     ready_accounts: countWhere(accounts, (account) => account.login_state === "ready"),
     total_accounts: accounts.length,
     needs_polling: needsPolling,

@@ -15,6 +15,7 @@ import {
   type AccountsOverviewSnapshot,
 } from "@/lib/accounts-snapshots";
 import { loginStateVariant } from "@/lib/accounts-ui";
+import { formatDateTime } from "@/lib/display-time";
 
 type AccountsLiveListProps = {
   initial: AccountsOverviewSnapshot;
@@ -100,7 +101,7 @@ export function AccountsLiveList({ initial }: AccountsLiveListProps) {
                       </div>
                       <div>
                         <dt className="text-muted-foreground">Last connected</dt>
-                        <dd className="font-medium text-foreground">{account.last_connected_at || "never"}</dd>
+                        <dd className="font-medium text-foreground">{account.last_connected_at ? formatDateTime(account.last_connected_at) : "never"}</dd>
                       </div>
                     </dl>
                   </div>

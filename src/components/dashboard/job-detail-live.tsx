@@ -18,7 +18,8 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { PollRefreshBanner } from "@/components/dashboard/poll-refresh-banner";
 import { usePollJson } from "@/hooks/use-poll-json";
 import { JOBS_MUTATED_EVENT, JOBS_POLL_INTERVAL_MS, type JobDetailSnapshot } from "@/lib/jobs-snapshots";
-import { formatJobDateTime, formatMessageBounds, jobStatusVariant } from "@/lib/job-ui";
+import { formatDateTime } from "@/lib/display-time";
+import { formatMessageBounds, jobStatusVariant } from "@/lib/job-ui";
 import { parseAllowedMediaTypeList, parseJsonStringList } from "@/lib/media-types";
 
 function FilterList({ label, values }: { label: string; values: string[] }) {
@@ -141,7 +142,7 @@ export function JobDetailLive({ initial }: JobDetailLiveProps) {
             hint={`${job.forward_unmapped} unmapped`}
           />
           <StatTile label="Local skips" value={job.local_skips} hint={`${job.flood_wait_events} FloodWait events`} />
-          <StatTile label="Last send attempt" value={formatJobDateTime(job.last_send_attempt_at)} />
+          <StatTile label="Last send attempt" value={formatDateTime(job.last_send_attempt_at)} />
         </div>
       </details>
       <details className="rounded-lg border bg-card p-4" open={job.status === "draft"}>
@@ -228,7 +229,7 @@ export function JobDetailLive({ initial }: JobDetailLiveProps) {
                     </DataTableCell>
                     <DataTableCell className="max-w-[22rem] break-words">{record.error_reason ?? "—"}</DataTableCell>
                     <DataTableCell className="whitespace-nowrap font-mono text-xs">
-                      {record.processed_at ?? "—"}
+                      {formatDateTime(record.processed_at)}
                     </DataTableCell>
                   </DataTableRow>
                 ))}

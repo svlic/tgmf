@@ -458,6 +458,27 @@ describe("job transfer observability", () => {
 });
 
 describe("account send serialization", () => {
+  it("claims different accounts concurrently and keeps each account's queue serial", () => {
+    const a = createReadyAccountAndJob("first", "+10000000101");
+    const b = createReadyAccountAndJob("second", "+10000000102");
+    jobRepository.requestStart(a.job.id);
+    jobRepository.requestStart(b.job.id);
+    expect(jobRepository.listRunnableAccounts().sort()).toEqual([a.account.id, b.account.id].sort());
+
+    expect(jobRepository.claimNext("worker-b", b.account.id)?.id).toBe(b.job.id);
+    expect(jobRepository.claimNext("worker-a", a.account.id)?.id).toBe(a.job.id);
+    expect(jobRepository.listRunnableAccounts()).toEqual([]);
+    const next = createJob(a.account.id)!;
+    jobRepository.requestStart(next.id);
+    expect(jobRepository.claimNext("another", a.account.id)).toBeNull();
+
+    jobRepository.setStatus(a.job.id, "completed");
+    workerRepository.heartbeat("worker-a", "idle");
+    expect(workerRepository.getLatest()?.current_job_id).toBe(b.job.id);
+    expect(jobRepository.claimNext("worker-a", a.account.id)?.id).toBe(next.id);
+    expect(jobRepository.getById(b.job.id)?.status).toBe("running");
+  });
+
   it("logs the worker state at resume without exposing account or message content", () => {
     const { job } = createReadyAccountAndJob("private-label", "+10000000019");
     jobRepository.setStatus(job.id, "paused", { worker_id: "blocked-worker" });

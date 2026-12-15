@@ -18,6 +18,7 @@ import type {
 } from "@/lib/types";
 import { generateId, nowIso } from "@/lib/runtime-utils";
 import { systemErrorFields, systemLog } from "@/lib/logger";
+import { formatLogTime } from "@/lib/display-time";
 import {
   computeFloodWaitCooldownMs,
   computeNextAdaptiveIntervalMs,
@@ -35,7 +36,9 @@ function logControlWorkerSnapshot(jobId: string) {
   // Optional diagnostics must not turn an accepted control action into an API failure.
   try {
     const job = jobRepository.getById(jobId);
-    const worker = workerRepository.getLatest();
+    const worker = getDb().prepare(
+      `SELECT * FROM worker_heartbeats WHERE current_job_id = ? ORDER BY heartbeat_at DESC LIMIT 1`,
+    ).get(jobId) as WorkerHeartbeatRow | undefined;
     const details = worker?.details_json ? JSON.parse(worker.details_json) : null;
     const account = job ? accountRepository.getById(job.account_id) : null;
     systemLog("info", "job_control_worker_snapshot", {
@@ -45,7 +48,7 @@ function logControlWorkerSnapshot(jobId: string) {
       workerHeartbeatAgeMs: worker ? Date.now() - Date.parse(worker.heartbeat_at) : null,
       workerPhase: typeof details?.phase === "string" ? details.phase : null,
       workerSourceMessageId: typeof details?.sourceMessageId === "number" ? details.sourceMessageId : null,
-      accountFloodWaitUntil: account?.flood_wait_until ?? null,
+      accountFloodWaitUntil: account?.flood_wait_until ? formatLogTime(Date.parse(account.flood_wait_until)) : null,
     });
   } catch (error) {
     systemLog("warn", "job_control_snapshot_failed", { jobId, ...systemErrorFields(error) });
@@ -246,6 +249,16 @@ export const dialogRepository = {
   },
 };
 
+const readyJob = `sync_jobs.status = 'pending'
+  AND (sync_jobs.retry_after IS NULL OR sync_jobs.retry_after <= @now)
+  AND (telegram_accounts.flood_wait_until IS NULL OR telegram_accounts.flood_wait_until <= @now)`;
+
+const abandonedJob = `sync_jobs.status = 'running' AND NOT EXISTS (
+  SELECT 1 FROM worker_heartbeats wh
+  WHERE wh.worker_id = sync_jobs.worker_id AND wh.current_job_id = sync_jobs.id
+    AND wh.status = 'running' AND wh.heartbeat_at >= @staleBefore
+)`;
+
 export const jobRepository = {
   list() {
     return getDb().prepare(`SELECT * FROM sync_jobs ORDER BY created_at DESC`).all() as SyncJobRow[];
@@ -418,7 +431,14 @@ export const jobRepository = {
       worker_id: null,
     });
   },
-  claimNext(workerId: string) {
+  listRunnableAccounts() {
+    return getDb().prepare(
+      `SELECT DISTINCT sync_jobs.account_id FROM sync_jobs
+       JOIN telegram_accounts ON telegram_accounts.id = sync_jobs.account_id
+       WHERE (${readyJob}) OR (${abandonedJob})`,
+    ).pluck().all({ now: nowIso(), staleBefore: new Date(Date.now() - WORKER_HEARTBEAT_STALE_MS).toISOString() }) as string[];
+  },
+  claimNext(workerId: string, accountId: string | null = null) {
     return getDb().transaction(() => {
       const now = nowIso();
       const staleBefore = new Date(Date.now() - WORKER_HEARTBEAT_STALE_MS).toISOString();
@@ -430,28 +450,17 @@ export const jobRepository = {
                worker_id = NULL,
                last_error_code = 'worker_stale_reclaimed',
                last_error_message = 'Worker lease expired; job reclaimed',
-               updated_at = ?
-           WHERE status = 'running'
-             AND (
-               worker_id IS NULL
-               OR NOT EXISTS (
-                 SELECT 1 FROM worker_heartbeats wh
-                 WHERE wh.worker_id = sync_jobs.worker_id
-                   AND wh.status != 'stale'
-                   AND wh.heartbeat_at >= ?
-               )
-             )`,
+               updated_at = @now
+           WHERE (@accountId IS NULL OR account_id = @accountId) AND ${abandonedJob}`,
         )
-        .run(now, staleBefore);
+        .run({ now, staleBefore, accountId });
 
       const candidate = getDb()
         .prepare(
           `SELECT sync_jobs.id
            FROM sync_jobs
            JOIN telegram_accounts ON telegram_accounts.id = sync_jobs.account_id
-           WHERE sync_jobs.status = 'pending'
-             AND (sync_jobs.retry_after IS NULL OR sync_jobs.retry_after <= ?)
-             AND (telegram_accounts.flood_wait_until IS NULL OR telegram_accounts.flood_wait_until <= ?)
+           WHERE (@accountId IS NULL OR sync_jobs.account_id = @accountId) AND ${readyJob}
              AND NOT EXISTS (
                SELECT 1 FROM sync_jobs active_job
                WHERE active_job.account_id = sync_jobs.account_id
@@ -460,7 +469,7 @@ export const jobRepository = {
            ORDER BY sync_jobs.created_at ASC
            LIMIT 1`,
         )
-        .get(now, now) as { id: string } | undefined;
+        .get({ now, accountId }) as { id: string } | undefined;
       if (!candidate) {
         return null;
       }
@@ -477,6 +486,7 @@ export const jobRepository = {
         return null;
       }
 
+      workerRepository.heartbeat(workerId, "running", candidate.id, { phase: "claimed" });
       return this.getById(candidate.id);
     })();
   },
@@ -567,7 +577,7 @@ export const jobRepository = {
         attempts: nextAttempts,
         maxRetries,
         delayMs,
-        retryAfter,
+        retryAfter: formatLogTime(Date.parse(retryAfter)),
         errorMessage: input.errorMessage,
       });
       return { deferred: true, attempts: nextAttempts, retryAfter };
@@ -643,7 +653,9 @@ export const jobRepository = {
       systemLog("warn", "job_flood_wait", {
         jobId: input.jobId, accountId: input.accountId, workerId: input.workerId,
         kind: input.kind ?? "flood_wait",
-        waitSeconds: input.waitSeconds, cooldownMs, adaptiveIntervalMs, floodWaitUntil, pacingHoldUntil,
+        waitSeconds: input.waitSeconds, cooldownMs, adaptiveIntervalMs,
+        floodWaitUntil: formatLogTime(Date.parse(floodWaitUntil)),
+        pacingHoldUntil: pacingHoldUntil ? formatLogTime(Date.parse(pacingHoldUntil)) : null,
       });
       return true;
     })();
@@ -913,7 +925,9 @@ export const workerRepository = {
     ).run(workerId, status, currentJobId ?? null, nowIso(), nowIso(), details ? JSON.stringify(details) : null);
   },
   getLatest() {
-    return getDb().prepare(`SELECT * FROM worker_heartbeats ORDER BY heartbeat_at DESC LIMIT 1`).get() as
+    return getDb().prepare(
+      `SELECT * FROM worker_heartbeats ORDER BY (status = 'running' AND heartbeat_at >= ?) DESC, heartbeat_at DESC LIMIT 1`,
+    ).get(new Date(Date.now() - WORKER_HEARTBEAT_STALE_MS).toISOString()) as
       | WorkerHeartbeatRow
       | undefined;
   },

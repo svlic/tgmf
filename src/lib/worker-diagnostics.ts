@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import { Worker } from "node:worker_threads";
+import { UTC8_OFFSET_MS } from "@/lib/display-time";
 import { systemLog } from "@/lib/logger";
 
 type DiagnosticContext = {
@@ -68,11 +69,16 @@ export function startWorkerDiagnostics(workerId: string) {
       lastCpu = cpu;
       lastCpuAt = now;
       if (!unresponsive && !wasUnresponsive && now - lastReport < 30_000) return;
-      const timestamp = new Date().toISOString();
+      const formatTime = ms => new Date(ms + workerData.offsetMs).toISOString().replace("Z", "+08:00");
+      const timestamp = formatTime(Date.now());
+      const displayContext = { ...context };
+      for (const key of ["operationStartedAt", "lastProgressAt", "stageStartedAt"]) {
+        if (context[key]) displayContext[key] = formatTime(Date.parse(context[key]));
+      }
       const event = unresponsive ? "worker_main_thread_unresponsive" : wasUnresponsive ? "worker_main_thread_responsive_again" : "worker_health";
       writeSync(2, JSON.stringify({
         timestamp, level: unresponsive ? "error" : "info", event,
-        workerId: workerData.workerId, pid: process.pid, ...context,
+        workerId: workerData.workerId, pid: process.pid, ...displayContext,
         mainThreadSilentMs, cpuPercent, rssBytes: process.memoryUsage.rss(),
         ...memory, eventLoopLagMsMaxSinceLastReport: maxEventLoopLagMs,
         operationElapsedMs: context.operationStartedAt ? Date.now() - Date.parse(context.operationStartedAt) : null,
@@ -85,7 +91,7 @@ export function startWorkerDiagnostics(workerId: string) {
     }, 5_000);
   `, {
     eval: true,
-    workerData: { workerId },
+    workerData: { workerId, offsetMs: UTC8_OFFSET_MS },
     resourceLimits: {
       maxOldGenerationSizeMb: 16,
       maxYoungGenerationSizeMb: 4,

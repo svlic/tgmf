@@ -1,3 +1,5 @@
+import { fork, type ChildProcess } from "node:child_process";
+import type { SyncJobRow } from "@/lib/types";
 import { jobRepository, workerRepository } from "@/lib/db/repositories";
 import { WORKER_POLL_INTERVAL_MS } from "@/lib/constants";
 import { processJob, WorkerCleanupError } from "@/lib/telegram/service";
@@ -8,6 +10,7 @@ import { startWorkerDiagnostics, updateWorkerDiagnostics, withWorkerDiagnosticSt
 
 const workerId = process.env.WORKER_ID?.trim() || generateId("worker");
 const stopDiagnostics = startWorkerDiagnostics(workerId);
+const children = new Map<string, ChildProcess>();
 let stopped = false;
 
 function heartbeat(status: "idle" | "running" | "stale", currentJobId?: string | null, details?: Record<string, unknown>) {
@@ -18,18 +21,8 @@ function heartbeat(status: "idle" | "running" | "stale", currentJobId?: string |
   }));
 }
 
-async function runJob() {
-  updateWorkerDiagnostics({ phase: "scheduler", mainStage: "scheduler" });
-  const job = withWorkerDiagnosticStage("claim_next", () => jobRepository.claimNext(workerId));
-  if (!job) {
-    updateWorkerDiagnostics({ jobId: null, accountId: null, sourceMessageId: null, phase: "idle", mainStage: "idle", operationStartedAt: null, lastProgressAt: null });
-    heartbeat("idle", null, { reason: "no_pending_jobs" });
-    await sleep(WORKER_POLL_INTERVAL_MS);
-    return;
-  }
-
+async function runJob(job: SyncJobRow) {
   updateWorkerDiagnostics({ jobId: job.id, accountId: job.account_id, sourceMessageId: job.next_message_id, phase: "claimed" });
-  heartbeat("running", job.id, { phase: "claimed" });
   systemLog("info", "job_claimed", { workerId, jobId: job.id, accountId: job.account_id, nextMessageId: job.next_message_id });
 
   try {
@@ -79,11 +72,30 @@ async function runJob() {
 }
 
 async function main() {
-  heartbeat("idle", null, { phase: "starting" });
   systemLog("info", "worker_started", { workerId, pid: process.pid });
+  const accountId = process.argv[2];
+  if (accountId) {
+    process.once("disconnect", () => process.exit(1));
+    while (!stopped) {
+      const job = withWorkerDiagnosticStage("claim_next", () => jobRepository.claimNext(workerId, accountId));
+      if (!job) break;
+      await runJob(job);
+    }
+    return;
+  }
 
+  updateWorkerDiagnostics({ phase: "scheduler", mainStage: "scheduler" });
   while (!stopped) {
-    await runJob();
+    for (const id of jobRepository.listRunnableAccounts()) {
+      // Pause/resume can requeue a job before its previous Telegram connection closes.
+      if (children.has(id)) continue;
+      const child = fork(__filename, [id], { env: { ...process.env, WORKER_ID: `${workerId}:${id}` } });
+      children.set(id, child);
+      child.on("error", (error) => systemLog("error", "account_worker_error", { accountId: id, ...systemErrorFields(error) }));
+      child.once("close", () => children.delete(id));
+    }
+    heartbeat("idle", null, { phase: "scheduler", activeAccounts: children.size });
+    await sleep(WORKER_POLL_INTERVAL_MS);
   }
 
   heartbeat("stale", null, { phase: "stopped" });
@@ -92,7 +104,7 @@ async function main() {
 function stop(signal: string) {
   stopped = true;
   systemLog("info", "worker_shutdown_requested", { workerId, signal });
-  heartbeat("stale", null, { phase: "shutdown", signal });
+  for (const child of children.values()) child.kill("SIGTERM");
 }
 
 process.on("SIGINT", () => stop("SIGINT"));
@@ -106,4 +118,8 @@ main().catch((error) => {
     hasError: true,
   });
   process.exitCode = 1;
-}).finally(stopDiagnostics);
+}).finally(async () => {
+  await stopDiagnostics();
+  // A fork's IPC listener otherwise keeps the account process alive after its queue drains.
+  if (process.send || process.exitCode) process.exit();
+});
