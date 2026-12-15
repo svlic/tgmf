@@ -4,6 +4,8 @@ import { useEffect, useId, useRef, useState } from "react";
 import { ACCOUNTS_MUTATED_EVENT } from "@/lib/accounts-snapshots";
 import { JOBS_MUTATED_EVENT } from "@/lib/jobs-snapshots";
 import { Button } from "@/components/ui/button";
+import { LinkButton } from "@/components/ui/link-button";
+import { parseAllowedMediaTypeList, parseJsonStringList } from "@/lib/media-types";
 import { Input } from "@/components/ui/input";
 import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
@@ -165,13 +167,16 @@ function getDialogRef(dialog: JobAccountOption["dialogs"][number]) {
   return dialog.username ? `@${dialog.username}` : dialog.peerId;
 }
 
-export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
+export function JobForm({ accounts, job }: { accounts: JobAccountOption[]; job?: SyncJobRow }) {
+  const locked = Boolean(job?.started_at);
+  const media = job ? parseAllowedMediaTypeList(job.allowed_media_types) : [];
+  const lines = (value?: string) => value ? parseJsonStringList(value).join("\n") : "";
   const [saving, setSaving] = useState(false);
-  const [start, setStart] = useState("");
+  const [start, setStart] = useState(String(job?.start_message_id || ""));
   const [state, setState] = useState<FormState>({ error: null, success: null });
-  const [selectedAccountId, setSelectedAccountId] = useState(accounts[0]?.id ?? "");
-  const [selection, setSelection] = useState<"range" | "search">("range");
-  const [mode, setMode] = useState<"forward" | "copy">("forward");
+  const [selectedAccountId, setSelectedAccountId] = useState(job?.account_id ?? accounts[0]?.id ?? "");
+  const [selection, setSelection] = useState(job?.selection ?? "range");
+  const [mode, setMode] = useState(job?.mode ?? "forward");
   const hasAccounts = accounts.length > 0;
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? accounts[0] ?? null;
 
@@ -188,14 +193,15 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
         }
         const formData = new FormData(event.currentTarget);
         const payload = {
+          updatedAt: job?.updated_at,
           accountId: selectedAccountId,
-          sourceChannelRef: String(formData.get("sourceChannelRef") || "").trim(),
-          targetChannelRef: String(formData.get("targetChannelRef") || "").trim(),
-          startMessageId: String(formData.get("startMessageId") || ""),
-          endMessageId: String(formData.get("endMessageId") || ""),
-          selection: String(formData.get("selection") || "range"),
-          searchQuery: String(formData.get("searchQuery") || "").trim(),
-          jobOrder: String(formData.get("jobOrder") || "asc"),
+          sourceChannelRef: formData.get("sourceChannelRef") ?? job?.source_channel_ref,
+          targetChannelRef: formData.get("targetChannelRef") ?? job?.target_channel_ref,
+          startMessageId: formData.get("startMessageId") ?? (job?.start_message_id || ""),
+          endMessageId: formData.get("endMessageId") ?? (job?.end_message_id || ""),
+          selection,
+          searchQuery: selection === "search" ? formData.get("searchQuery") ?? job?.search_query : "",
+          jobOrder: formData.get("jobOrder") ?? job?.job_order,
           mode: String(formData.get("mode") || "forward"),
           albumStrategy: String(formData.get("albumStrategy") || "full_group"),
           delaySeconds: Number(formData.get("delaySeconds") || 2),
@@ -206,8 +212,9 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
           regexBlacklist: parseFilterLines(formData.get("regexBlacklist")),
         };
         setSaving(true);
-        const result = await submitJson<{ job: SyncJobRow | null }>("/api/jobs", payload)
-          .catch(() => ({ ok: false as const, error: "Could not confirm draft creation. Check your jobs before retrying." }));
+        const result = await submitJson<{ job: SyncJobRow | null }>(
+          job ? `/api/jobs/${job.id}` : "/api/jobs", payload, job ? "PUT" : "POST",
+        ).catch(() => ({ ok: false as const, error: "Could not confirm the save. Check your jobs before retrying." }));
         if (!result.ok) {
           setSaving(false);
           setState({ error: result.error, success: null });
@@ -216,16 +223,16 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
 
         if (!result.data.job) {
           setSaving(false);
-          setState({ error: "Job was created, but the server did not return its details.", success: null });
+          setState({ error: "The server did not return the saved job.", success: null });
           return;
         }
 
-        setState({ error: null, success: "Job created" });
+        setState({ error: null, success: job ? "Changes saved" : "Job created" });
         window.location.replace(`/jobs/${result.data.job.id}`);
       }}
     >
       <fieldset className="space-y-6 [&>fieldset]:bg-card [&>fieldset]:shadow-[var(--shadow-panel)] [&>fieldset]:pt-0 [&_legend]:float-left [&_legend]:w-full [&_legend]:border-b [&_legend]:px-0 [&_legend]:py-4 md:[&_legend]:col-span-2" disabled={!hasAccounts || saving}>
-        <fieldset className="grid gap-5 rounded-lg border border-border/70 p-5 md:grid-cols-2">
+        <fieldset disabled={locked} className="grid gap-5 rounded-lg border border-border/70 p-5 md:grid-cols-2">
           <legend className="px-2 text-lg font-semibold">1. Account and channels</legend>
           <Field className="md:col-span-2">
             <FieldLabel htmlFor="accountId">Telegram account</FieldLabel>
@@ -237,16 +244,16 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
               ))}
             </Select>
             <FieldDescription>
-              Choose an account with access to both channels. Select a saved dialog or enter a channel manually.
+              {locked ? "Account, channels, message selection and order are locked to preserve progress." : "Choose an account with access to both channels. Select a saved dialog or enter a channel manually."}
             </FieldDescription>
           </Field>
           <Field>
             <FieldLabel htmlFor="sourceChannelRef">Source channel</FieldLabel>
-            <Input id="sourceChannelRef" name="sourceChannelRef" list="selected-account-dialogs" placeholder="username, peer ID, or invite ref" required />
+            <Input id="sourceChannelRef" name="sourceChannelRef" defaultValue={job?.source_channel_ref} list="selected-account-dialogs" placeholder="username, peer ID, or invite ref" required />
           </Field>
           <Field>
             <FieldLabel htmlFor="targetChannelRef">Target channel</FieldLabel>
-            <Input id="targetChannelRef" name="targetChannelRef" list="selected-account-dialogs" placeholder="username, peer ID, or invite ref" required />
+            <Input id="targetChannelRef" name="targetChannelRef" defaultValue={job?.target_channel_ref} list="selected-account-dialogs" placeholder="username, peer ID, or invite ref" required />
             <datalist id="selected-account-dialogs">
               {selectedAccount?.dialogs.map((dialog) => (
                 <option
@@ -258,7 +265,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
             </datalist>
           </Field>
         </fieldset>
-        <fieldset className="grid gap-5 rounded-lg border border-border/70 p-5 md:grid-cols-2">
+        <fieldset disabled={locked} className="grid gap-5 rounded-lg border border-border/70 p-5 md:grid-cols-2 disabled:[&_label]:cursor-default">
           <legend className="px-2 text-lg font-semibold">2. Message selection</legend>
           <Field className="md:col-span-2">
             <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted p-1 sm:max-w-sm">
@@ -275,6 +282,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
             <Input
               id="searchQuery"
               name="searchQuery"
+              defaultValue={job?.search_query ?? ""}
               maxLength={512}
               placeholder="Keywords Telegram should match"
               disabled={selection !== "search"}
@@ -287,6 +295,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
             <Input
               id="startMessageId"
               name="startMessageId"
+              value={start}
               type="number"
               min={1}
               placeholder="1"
@@ -303,6 +312,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
             <Input
               id="endMessageId"
               name="endMessageId"
+              defaultValue={job?.end_message_id || ""}
               type="number"
               min={start || 1}
               placeholder="100"
@@ -330,14 +340,14 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
           </Field>
           <Field>
             <FieldLabel htmlFor="jobOrder">Message order</FieldLabel>
-            <Select id="jobOrder" name="jobOrder" defaultValue="asc">
+            <Select id="jobOrder" name="jobOrder" disabled={locked} defaultValue={job?.job_order ?? "asc"}>
               <option value="asc">Ascending</option>
               <option value="desc">Descending</option>
             </Select>
           </Field>
           <Field>
             <FieldLabel htmlFor="albumStrategy">Album strategy</FieldLabel>
-            <Select id="albumStrategy" name="albumStrategy" defaultValue="full_group">
+            <Select id="albumStrategy" name="albumStrategy" defaultValue={job?.album_strategy ?? "full_group"}>
               <option value="full_group">All eligible album members</option>
               <option value="captioned_only">Only the member with a caption</option>
             </Select>
@@ -350,7 +360,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
           </Field>
           <Field>
             <FieldLabel htmlFor="delaySeconds">Delay between messages (seconds)</FieldLabel>
-            <Input id="delaySeconds" name="delaySeconds" type="number" min={0} defaultValue={2} placeholder="2" required />
+            <Input id="delaySeconds" name="delaySeconds" type="number" min={0} max={600} defaultValue={job?.delay_seconds ?? 2} placeholder="2" required />
             <FieldDescription>Throttle sends when the target channel is rate sensitive.</FieldDescription>
           </Field>
         </fieldset>
@@ -359,7 +369,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
           <p className="text-sm text-muted-foreground">
             No filters are applied by default. Expand a section to configure filters; collapsing it keeps your values active.
           </p>
-          <details className="rounded-lg border border-border/70 p-4">
+          <details open={media.length > 0} className="rounded-lg border border-border/70 p-4">
             <summary className="cursor-pointer text-sm font-medium">Media types</summary>
             <div className="mt-4">
               <Field className="md:col-span-2">
@@ -371,6 +381,7 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
                         type="checkbox"
                         name="allowedMediaTypes"
                         value={mediaType}
+                        defaultChecked={media.includes(mediaType)}
                         className="size-4 rounded border-border text-foreground accent-foreground"
                       />
                       <span>{mediaType}</span>
@@ -381,27 +392,27 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
               </Field>
             </div>
           </details>
-          <details className="rounded-lg border border-border/70 p-4">
+          <details open={job && [job.keyword_whitelist, job.keyword_blacklist, job.regex_whitelist, job.regex_blacklist].some(lines)} className="rounded-lg border border-border/70 p-4">
             <summary className="cursor-pointer text-sm font-medium">Keywords and regular expressions</summary>
             <div className="mt-4 grid gap-5 lg:grid-cols-2">
               <Field>
                 <FieldLabel htmlFor="keywordWhitelist">Keyword whitelist</FieldLabel>
-                <Textarea id="keywordWhitelist" name="keywordWhitelist" placeholder="One keyword per line" />
+                <Textarea id="keywordWhitelist" name="keywordWhitelist" defaultValue={lines(job?.keyword_whitelist)} placeholder="One keyword per line" />
                 <FieldDescription>If set, a message must contain at least one keyword or whitelist regex to be transferred.</FieldDescription>
               </Field>
               <Field>
                 <FieldLabel htmlFor="keywordBlacklist">Keyword blacklist</FieldLabel>
-                <Textarea id="keywordBlacklist" name="keywordBlacklist" placeholder="One keyword per line" />
+                <Textarea id="keywordBlacklist" name="keywordBlacklist" defaultValue={lines(job?.keyword_blacklist)} placeholder="One keyword per line" />
                 <FieldDescription>Messages containing any blacklist keyword are skipped before whitelist checks.</FieldDescription>
               </Field>
               <Field>
                 <FieldLabel htmlFor="regexWhitelist">Regex whitelist</FieldLabel>
-                <Textarea id="regexWhitelist" name="regexWhitelist" placeholder="One regular expression per line" />
+                <Textarea id="regexWhitelist" name="regexWhitelist" defaultValue={lines(job?.regex_whitelist)} placeholder="One regular expression per line" />
                 <FieldDescription>Regular expressions are matched against message text and captions.</FieldDescription>
               </Field>
               <Field>
                 <FieldLabel htmlFor="regexBlacklist">Regex blacklist</FieldLabel>
-                <Textarea id="regexBlacklist" name="regexBlacklist" placeholder="One regular expression per line" />
+                <Textarea id="regexBlacklist" name="regexBlacklist" defaultValue={lines(job?.regex_blacklist)} placeholder="One regular expression per line" />
                 <FieldDescription>Blacklist regex matches take priority over whitelist matches.</FieldDescription>
               </Field>
             </div>
@@ -410,9 +421,9 @@ export function JobCreateForm({ accounts }: { accounts: JobAccountOption[] }) {
         <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
           <div className="space-y-2">
             <Button type="submit" disabled={!hasAccounts || saving}>
-              {saving ? "Creating draft…" : "Create draft"}
+              {job ? (saving ? "Saving…" : "Save changes") : (saving ? "Creating draft…" : "Create draft")}
             </Button>
-            <p className="text-xs text-muted-foreground">Review the job details before starting the transfer.</p>
+            <p className="text-xs text-muted-foreground">{job ? "The job will stay paused." : "Review the job details before starting the transfer."}</p>
           </div>
           <FormFeedback state={state} />
         </div>
@@ -747,6 +758,7 @@ export function JobActionButtons({ jobId, status }: { jobId: string; status: str
       >
         {pendingAction === "pause" ? "Pausing..." : "Pause"}
       </Button>}
+      {status === "paused" && !disabled && <LinkButton href={`/jobs/${jobId}/edit`} variant="secondary" size="sm">Edit</LinkButton>}
       {["paused", "failed"].includes(status) && <Button
         size="sm"
         onClick={() => {

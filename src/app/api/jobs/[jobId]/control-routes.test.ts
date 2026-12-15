@@ -60,6 +60,37 @@ describe("job control API routes", () => {
     assertCsrfMock.mockResolvedValue(undefined);
   });
 
+  it("edits a paused job without resetting progress or accepting stale changes", async () => {
+    const { repositories } = await loadModules();
+    const { PUT } = await import("./route");
+    const jobs = repositories.jobRepository;
+    const job = createDraftJob(repositories);
+    const paused = jobs.setStatus(job.id, "paused", {
+      started_at: new Date().toISOString(), processed_messages: 2, succeeded_messages: 2, next_message_id: 3,
+    })!;
+    const save = (changes = {}) => PUT(new Request("http://localhost/api/jobs", {
+      method: "PUT",
+      body: JSON.stringify({
+        updatedAt: paused.updated_at, accountId: job.account_id, sourceChannelRef: "@source", targetChannelRef: "@target",
+        startMessageId: 1, endMessageId: 5, jobOrder: "asc", mode: "copy", delaySeconds: 0,
+        albumStrategy: "captioned_only", keywordBlacklist: ["spam"], ...changes,
+      }),
+    }), { params: Promise.resolve({ jobId: job.id }) });
+
+    expect((await save({ endMessageId: 7 })).status).toBe(400);
+    expect((await save({ regexWhitelist: ["["] })).status).toBe(400);
+    expect((await save({ updatedAt: "stale" })).status).toBe(409);
+    expect(jobs.getById(job.id)).toEqual(paused);
+    expect((await save()).status).toBe(200);
+    expect(jobs.getById(job.id)).toMatchObject({
+      status: "paused", mode: "copy", delay_seconds: 0, album_strategy: "captioned_only", keyword_blacklist: '["spam"]',
+      total_messages: 5, processed_messages: 2, succeeded_messages: 2, next_message_id: 3,
+    });
+    const resumed = jobs.requestResume(job.id)!;
+    expect((await save({ updatedAt: resumed.updated_at })).status).toBe(409);
+    expect(jobs.getById(job.id)).toEqual(resumed);
+  });
+
   it("returns 404 for missing jobs across start, pause, resume, and cancel", async () => {
     const { startRoute, pauseRoute, resumeRoute, cancelRoute } = await loadModules();
 
