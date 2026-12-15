@@ -92,6 +92,8 @@ export type SyncJobRow = {
   last_error_message: string | null;
   cancel_requested_at: string | null;
   started_at: string | null;
+  run_started_at: string | null;
+  runtime_ms: number | null;
   finished_at: string | null;
   created_at: string;
   updated_at: string;

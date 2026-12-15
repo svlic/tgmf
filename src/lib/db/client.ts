@@ -52,8 +52,24 @@ function runCompatibilityMigrations(db: Database.Database) {
   ensureColumn(db, "sync_jobs", "last_send_attempt_at", "last_send_attempt_at TEXT");
   ensureColumn(db, "sync_jobs", "retry_after", "retry_after TEXT");
   ensureColumn(db, "sync_jobs", "consecutive_transient_errors", "consecutive_transient_errors INTEGER NOT NULL DEFAULT 0");
+  ensureColumn(db, "sync_jobs", "run_started_at", "run_started_at TEXT");
+  ensureColumn(db, "sync_jobs", "runtime_ms", "runtime_ms INTEGER");
 
   db.transaction(() => {
+    // Legacy jobs have no pause history. Start measuring open runs at migration.
+    db.prepare(`UPDATE sync_jobs SET run_started_at = ?, runtime_ms = 0
+      WHERE status = 'running' AND run_started_at IS NULL`).run(new Date().toISOString());
+    // Web controls and worker retries change status through separate SQL paths.
+    db.exec(`CREATE TRIGGER IF NOT EXISTS sync_jobs_runtime AFTER UPDATE OF status ON sync_jobs
+      WHEN (OLD.status = 'running') != (NEW.status = 'running')
+      BEGIN
+        UPDATE sync_jobs SET
+          run_started_at = CASE WHEN NEW.status = 'running' THEN NEW.updated_at END,
+          runtime_ms = COALESCE(OLD.runtime_ms, 0) + CASE WHEN OLD.status = 'running' THEN
+            MAX(0, ROUND((unixepoch(NEW.updated_at, 'subsec') - unixepoch(OLD.run_started_at, 'subsec')) * 1000))
+            ELSE 0 END
+        WHERE id = NEW.id;
+      END`);
     db.prepare(
       `UPDATE message_transfer_records
        SET status = 'warn'

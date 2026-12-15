@@ -16,6 +16,7 @@ export type JobListItemSnapshot = {
   processed_messages: number;
   total_messages: number;
   progress_percent: number;
+  runtime_label: string;
   last_error_code: string | null;
   last_error_message: string | null;
   finished_at: string | null;
@@ -45,6 +46,7 @@ export type JobDetailSnapshot = {
   account_label: string | null;
   account_phone: string | null;
   progress_percent: number;
+  runtime_label: string;
   needs_polling: boolean;
   record_count: number;
   record_limit: number;

@@ -28,6 +28,15 @@ function countWhere<T>(items: readonly T[], matches: (item: T) => boolean) {
   return count;
 }
 
+function formatRuntime(job: SyncJobRow) {
+  if (job.runtime_ms === null) return job.started_at ? "—" : "00:00:00";
+  const current = job.run_started_at ? Math.max(0, Date.now() - Date.parse(job.run_started_at)) : 0;
+  const seconds = Math.floor((job.runtime_ms + current) / 1000);
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map((part) => String(part).padStart(2, "0"))
+    .join(":");
+}
+
 function toJobListItem(job: SyncJobRow, account: TelegramAccountRow | null): JobListItemSnapshot {
   return {
     id: job.id,
@@ -41,6 +50,7 @@ function toJobListItem(job: SyncJobRow, account: TelegramAccountRow | null): Job
     processed_messages: job.processed_messages,
     total_messages: job.total_messages,
     progress_percent: jobProgressPercent(job.processed_messages, job.total_messages),
+    runtime_label: formatRuntime(job),
     last_error_code: job.last_error_code,
     last_error_message: job.last_error_message,
     finished_at: job.finished_at,
@@ -117,6 +127,7 @@ export function buildJobDetailSnapshot(jobId: string): JobDetailSnapshot | null 
     account_label: account?.label ?? null,
     account_phone: account?.phone_number ?? null,
     progress_percent: jobProgressPercent(job.processed_messages, job.total_messages),
+    runtime_label: formatRuntime(job),
     needs_polling: REFRESHING_JOB_STATUSES.includes(job.status),
     record_count: recordCount,
     record_limit: JOB_DETAIL_RECORD_LIMIT,

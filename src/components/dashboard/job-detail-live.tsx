@@ -91,6 +91,7 @@ export function JobDetailLive({ initial }: JobDetailLiveProps) {
             style={{ width: `${data.progress_percent}%` }}
           />
         </div>
+        <span className="text-sm tabular-nums text-muted-foreground">Runtime {data.runtime_label}</span>
         <JobActionButtons jobId={job.id} status={job.status} />
       </div>
       {job.last_error_message && job.last_error_code !== "telegram_flood_wait" && (

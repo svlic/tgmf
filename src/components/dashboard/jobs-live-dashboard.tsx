@@ -199,6 +199,7 @@ export function JobsLiveDashboard({ initial }: { initial: JobsOverviewSnapshot }
                       <p className="text-xs text-muted-foreground">
                         {job.account_label ?? "Deleted account"} · {job.mode} ·{" "}
                         {formatMessageBounds(job.selection, job.start_message_id, job.end_message_id)}
+                        {" · "}<span className="whitespace-nowrap tabular-nums">Runtime {job.runtime_label}</span>
                         {job.finished_at && ` · Finished ${formatDateTime(job.finished_at)}`}
                       </p>
                       {job.last_error_message && job.last_error_code !== "telegram_flood_wait" && (

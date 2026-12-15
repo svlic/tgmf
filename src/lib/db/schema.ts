@@ -79,6 +79,8 @@ export const schemaStatements = [
     last_error_message TEXT,
     cancel_requested_at TEXT,
     started_at TEXT,
+    run_started_at TEXT,
+    runtime_ms INTEGER,
     finished_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,

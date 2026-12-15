@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getDb } from "@/lib/db/client";
 import { JOB_DETAIL_RECORD_LIMIT } from "@/lib/jobs-snapshots";
 import type { JobStatus } from "@/lib/types";
@@ -54,6 +54,37 @@ describe("job dashboard repositories", () => {
     } finally {
       getDb().prepare("DELETE FROM sync_jobs WHERE account_id = ?").run(account.id);
       repositories.accountRepository.delete(account.id);
+    }
+  });
+
+  it("counts only running intervals across pause, resume and completion", () => {
+    const { accountRepository, jobRepository } = repositories;
+    const account = accountRepository.create({ label: "Runtime", phoneNumber: "+10000000004" })!;
+    vi.useFakeTimers();
+    try {
+      const { id } = jobRepository.create({
+        accountId: account.id, sourceChannelRef: "source", targetChannelRef: "target",
+        startMessageId: 1, endMessageId: 3, jobOrder: "asc", mode: "forward", albumStrategy: "full_group",
+      })!;
+      jobRepository.requestStart(id);
+      vi.advanceTimersByTime(5000);
+      jobRepository.claimNext("worker", account.id);
+      vi.advanceTimersByTime(3600750);
+      expect(dashboard.buildJobDetailSnapshot(id)?.runtime_label).toBe("01:00:00");
+      jobRepository.requestPause(id);
+      vi.advanceTimersByTime(60000);
+      expect(dashboard.buildJobsOverviewSnapshot().active_jobs[0].runtime_label).toBe("01:00:00");
+      jobRepository.requestResume(id);
+      vi.advanceTimersByTime(10000);
+      jobRepository.claimNext("worker", account.id);
+      vi.advanceTimersByTime(61250);
+      jobRepository.setStatus(id, "completed");
+      vi.advanceTimersByTime(3000);
+      expect(dashboard.buildJobsOverviewSnapshot().archived_jobs[0].runtime_label).toBe("01:01:02");
+    } finally {
+      vi.useRealTimers();
+      getDb().prepare("DELETE FROM sync_jobs WHERE account_id = ?").run(account.id);
+      accountRepository.delete(account.id);
     }
   });
 
