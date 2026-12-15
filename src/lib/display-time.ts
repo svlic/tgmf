@@ -8,5 +8,5 @@ export function formatDateTime(value: string | null) {
   if (!value) return "—";
   const timestamp = Date.parse(value);
   if (Number.isNaN(timestamp)) return value;
-  return `${formatLogTime(timestamp).slice(0, 19).replace("T", " ")} UTC+8`;
+  return formatLogTime(timestamp).slice(0, 19).replace("T", " ");
 }
