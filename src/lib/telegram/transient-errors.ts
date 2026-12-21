@@ -28,17 +28,6 @@ const SAFE_TIMEOUT_RETRY_PHASES = new Set([
   "rate_limit",
 ]);
 
-/**
- * Send-like phases where an operation timeout means remote delivery is uncertain.
- * The affected message(s) are already isolated as terminal `warn` records so they will NOT be resent,
- * and the job itself can safely defer and auto-continue with subsequent messages after Worker restart.
- */
-const UNCERTAIN_SEND_TIMEOUT_PHASES = new Set([
-  "forward",
-  "send_text",
-  "upload_media",
-]);
-
 const TRANSIENT_ERROR_CODE_SET = new Set([
   "ECONNRESET",
   "ECONNREFUSED",
@@ -83,16 +72,6 @@ export function isRetryableTimeoutError(error: unknown): boolean {
   return error instanceof JobExecutionError
     && error.code === "operation_timeout"
     && SAFE_TIMEOUT_RETRY_PHASES.has(error.phase);
-}
-
-/**
- * Determine whether an operation timeout occurred during a send/forward/upload phase.
- * The timed-out message(s) are marked terminal `warn` and will not be resent, while the job continues.
- */
-export function isUncertainSendTimeoutError(error: unknown): boolean {
-  return error instanceof JobExecutionError
-    && error.code === "operation_timeout"
-    && UNCERTAIN_SEND_TIMEOUT_PHASES.has(error.phase);
 }
 
 /**

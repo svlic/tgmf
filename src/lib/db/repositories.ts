@@ -833,6 +833,15 @@ export const jobEventRepository = {
   },
 };
 
+type TransferRecordInput = {
+  jobId: string;
+  sourceMessageId: number;
+  targetMessageId?: number | null;
+  mediaGroupId?: string | null;
+  status: MessageTransferRecordRow["status"];
+  errorReason?: string | null;
+};
+
 export const transferRecordRepository = {
   countForJob(jobId: string) {
     const row = getDb()
@@ -895,14 +904,7 @@ export const transferRecordRepository = {
     return row?.source_message_id ?? null;
   },
 
-  upsertMany(inputs: ReadonlyArray<{
-    jobId: string;
-    sourceMessageId: number;
-    targetMessageId?: number | null;
-    mediaGroupId?: string | null;
-    status: MessageTransferRecordRow["status"];
-    errorReason?: string | null;
-  }>) {
+  upsertMany(inputs: ReadonlyArray<TransferRecordInput>) {
     if (inputs.length === 0) {
       return;
     }
@@ -937,35 +939,8 @@ export const transferRecordRepository = {
     transaction(inputs);
   },
 
-  upsert(input: {
-    jobId: string;
-    sourceMessageId: number;
-    targetMessageId?: number | null;
-    mediaGroupId?: string | null;
-    status: MessageTransferRecordRow["status"];
-    errorReason?: string | null;
-  }) {
-    getDb().prepare(
-      `INSERT INTO message_transfer_records (
-        id, job_id, source_message_id, target_message_id, media_group_id, status, error_reason, processed_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(job_id, source_message_id)
-      DO UPDATE SET target_message_id = excluded.target_message_id,
-                    media_group_id = excluded.media_group_id,
-                    status = excluded.status,
-                    error_reason = excluded.error_reason,
-                    processed_at = excluded.processed_at`,
-    ).run(
-      generateId("rec"),
-      input.jobId,
-      input.sourceMessageId,
-      input.targetMessageId ?? null,
-      input.mediaGroupId ?? null,
-      input.status,
-      input.errorReason ?? null,
-      nowIso(),
-      nowIso(),
-    );
+  upsert(input: TransferRecordInput) {
+    this.upsertMany([input]);
   },
 };
 

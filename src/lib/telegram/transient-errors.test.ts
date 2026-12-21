@@ -6,7 +6,6 @@ import {
   isFatalJobError,
   isRetryableTimeoutError,
   isTransientTelegramError,
-  isUncertainSendTimeoutError,
   shouldAutoContinueJobError,
 } from "@/lib/telegram/transient-errors";
 
@@ -15,7 +14,6 @@ describe("transient error classification", () => {
     for (const phase of ["connect", "search", "fetch_messages", "fetch_album", "download_media", "rate_limit"]) {
       const error = new JobExecutionError("operation_timeout", phase);
       expect(isRetryableTimeoutError(error)).toBe(true);
-      expect(isUncertainSendTimeoutError(error)).toBe(false);
       expect(isTransientTelegramError(error)).toBe(true);
       expect(shouldAutoContinueJobError(error)).toBe(true);
     }
@@ -23,7 +21,6 @@ describe("transient error classification", () => {
     for (const phase of ["forward", "send_text", "upload_media"]) {
       const error = new JobExecutionError("operation_timeout", phase);
       expect(isRetryableTimeoutError(error)).toBe(false);
-      expect(isUncertainSendTimeoutError(error)).toBe(true);
       expect(isTransientTelegramError(error)).toBe(false);
       expect(shouldAutoContinueJobError(error)).toBe(true);
     }
